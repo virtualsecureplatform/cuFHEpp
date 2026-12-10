@@ -21,6 +21,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <include/bootstrap_gpu.cuh>
 #include <include/cufhe_gpu.cuh>
 #include <include/error_gpu.cuh>
@@ -29,11 +30,12 @@
 #include <include/ntt_small_modulus.cuh>
 #include <include/utils_gpu.cuh>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
 
-#if defined(CUFHE_COOPERATIVE_NAND)
+#if defined(CUFHE_COOPERATIVE_NAND) || defined(CUFHE_COOPERATIVE_FFT_NAND)
 #if defined(CUFHE_USE_HIP)
 #include <hip/hip_cooperative_groups.h>
 #else
@@ -43,7 +45,7 @@
 
 namespace cufhe {
 
-#if defined(CUFHE_COOPERATIVE_NAND)
+#if defined(CUFHE_COOPERATIVE_NAND) || defined(CUFHE_COOPERATIVE_FFT_NAND)
 namespace {
 std::vector<cudaMemPool_t> cooperative_scratch_pools;
 void InitializeCooperativeScratchPools(int gpu_count);
@@ -137,7 +139,15 @@ __global__ void __TRGSW2FFT__(NTTValue* const bk_fft,
         for (int s = 0; s < GPUFFTSharedSyncCount<N>(); s++) __syncthreads();
     }
 
-    if (tid < HALF_N) {
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<P>) {
+        // Store even frequencies [0,2,...,510] in [0..255] and odd frequencies
+        // [1,3,...,511] in [256..511] for 100% coalesced stride-1 warp loads.
+        if (tid < FFT_THREADS) {
+            bk_fft[out_index + tid] = sh_fft[2 * tid];
+            bk_fft[out_index + FFT_THREADS + tid] = sh_fft[2 * tid + 1];
+        }
+    }
+    else if (tid < HALF_N) {
         bk_fft[out_index + tid] = sh_fft[tid];
     }
 }
@@ -221,6 +231,9 @@ void InitializeNTThandlers(const int gpuNum)
 #ifdef USE_GPU_FFT
     // GPU-FFT mode: generate tables and allocate per-GPU device memory
     CuNTTHandler<>::Create();
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    InitializeCooperativeScratchPools(gpuNum);
+#endif
     for (int i = 0; i < gpuNum; i++) {
         cudaSetDevice(i);
         ntt_handlers.push_back(new CuNTTHandler<>());
@@ -365,12 +378,19 @@ void DeleteBootstrappingKeyNTT(const int gpuNum)
         cudaFree(bk_ntts[i]);
         delete ntt_handlers[i];
     }
+    bk_ntts.clear();
     ntt_handlers.clear();
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if (ntt_handlers_lvl02.empty()) DeleteCooperativeScratchPools();
+#endif
 }
 
 void InitializeNTThandlers_lvl02(const int gpuNum)
 {
     CuNTTHandler<TFHEpp::lvl2param::n, 64>::Create();
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    InitializeCooperativeScratchPools(gpuNum);
+#endif
     for (int i = 0; i < gpuNum; i++) {
         cudaSetDevice(i);
         ntt_handlers_lvl02.push_back(new CuNTTHandler<TFHEpp::lvl2param::n, 64>());
@@ -392,6 +412,9 @@ void DeleteBootstrappingKeyNTT_lvl02(const int gpuNum)
     }
     ntt_handlers_lvl02.clear();
     CuNTTHandler<TFHEpp::lvl2param::n, 64>::Destroy();
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if (ntt_handlers.empty()) DeleteCooperativeScratchPools();
+#endif
 }
 
 void BootstrappingKeyFlatToNTT_lvl02(
@@ -490,6 +513,9 @@ void TRGSW2NTT(cuFHETRGSWNTTlvl1& trgswntt,
 
 void InitializeNTThandlers(const int gpuNum)
 {
+#if defined(CUFHE_COOPERATIVE_NAND)
+    InitializeCooperativeScratchPools(gpuNum);
+#endif
     for (int i = 0; i < gpuNum; i++) {
         cudaSetDevice(i);
 
@@ -627,6 +653,9 @@ void DeleteBootstrappingKeyNTT(const int gpuNum)
         delete ntt_handlers[i];
     }
     ntt_handlers.clear();
+#if defined(CUFHE_COOPERATIVE_NAND)
+    if (ntt_handlers_lvl02.empty()) DeleteCooperativeScratchPools();
+#endif
 }
 
 void InitializeNTThandlers_lvl02(const int gpuNum)
@@ -659,7 +688,7 @@ void DeleteBootstrappingKeyNTT_lvl02(const int gpuNum)
     ntt_handlers_lvl02.clear();
     CuNTTHandler<TFHEpp::lvl2param::n, 64>::Destroy();
 #if defined(CUFHE_COOPERATIVE_NAND)
-    DeleteCooperativeScratchPools();
+    if (ntt_handlers.empty()) DeleteCooperativeScratchPools();
 #endif
 }
 
@@ -781,12 +810,16 @@ __launch_bounds__(NUM_THREAD4HOMGATE<TFHEpp::lvl1param>, MIN_BLOCKS4HOMGATE<TFHE
             int digit_linear = j * lvl1param::l + digit;
             if (tid < HALF_N) {
                 double2 fft_val = sh_fft[tid];
+                const uint32_t bk_idx =
+                    USE_GPU_FFT_256_BLOCK_BINARY<lvl1param>
+                        ? ((tid & 1) ? ((HALF_N >> 1) + (tid >> 1)) : (tid >> 1))
+                        : tid;
 #pragma unroll
                 for (int out_k = 0; out_k <= lvl1param::k; out_k++) {
                     double2 bk_val = __ldg(
                         &tgsw_fft[((lvl1param::k + 1) * digit_linear + out_k) *
                                       HALF_N +
-                                  tid]);
+                                  bk_idx]);
                     sh_accum[out_k * HALF_N + tid] += fft_val * bk_val;
                 }
             }
@@ -890,12 +923,16 @@ __launch_bounds__(NUM_THREAD4HOMGATE<TFHEpp::lvl1param>, MIN_BLOCKS4HOMGATE<TFHE
             int digit_linear = j * lvl1param::l + digit;
             if (tid < HALF_N) {
                 double2 fft_val = sh_fft[tid];
+                const uint32_t bk_idx =
+                    USE_GPU_FFT_256_BLOCK_BINARY<lvl1param>
+                        ? ((tid & 1) ? ((HALF_N >> 1) + (tid >> 1)) : (tid >> 1))
+                        : tid;
 #pragma unroll
                 for (int out_k = 0; out_k <= lvl1param::k; out_k++) {
                     double2 bk_val = __ldg(
                         &tgsw_fft[((lvl1param::k + 1) * digit_linear + out_k) *
                                       HALF_N +
-                                  tid]);
+                                  bk_idx]);
                     sh_accum[out_k * HALF_N + tid] += fft_val * bk_val;
                 }
             }
@@ -1050,9 +1087,184 @@ __launch_bounds__(NUM_THREAD4HOMGATE<TFHEpp::lvl1param>, MIN_BLOCKS4HOMGATE<TFHE
 
 #endif  // USE_FFT
 
+namespace {
+
+struct CachedDeviceInfo {
+    std::atomic<bool> ready{false};
+    cudaDeviceProp prop{};
+    int mem_pools_supported = 0;
+};
+constexpr int kMaxCachedGpus = 16;
+CachedDeviceInfo g_device_info_cache[kMaxCachedGpus];
+std::mutex g_device_info_mutex;
+
+inline const CachedDeviceInfo& GetCachedDeviceInfo(int gpu)
+{
+    if (gpu >= 0 && gpu < kMaxCachedGpus &&
+        g_device_info_cache[gpu].ready.load(std::memory_order_acquire)) {
+        return g_device_info_cache[gpu];
+    }
+    std::lock_guard<std::mutex> lock(g_device_info_mutex);
+    if (gpu >= 0 && gpu < kMaxCachedGpus) {
+        auto& info = g_device_info_cache[gpu];
+        if (!info.ready.load(std::memory_order_relaxed)) {
+            CuSafeCall(cudaGetDeviceProperties(&info.prop, gpu));
+            CuSafeCall(cudaDeviceGetAttribute(
+                &info.mem_pools_supported,
+                cudaDevAttrMemoryPoolsSupported, gpu));
+            info.ready.store(true, std::memory_order_release);
+        }
+        return info;
+    }
+    static thread_local CachedDeviceInfo fallback;
+    CuSafeCall(cudaGetDeviceProperties(&fallback.prop, gpu));
+    CuSafeCall(cudaDeviceGetAttribute(
+        &fallback.mem_pools_supported,
+        cudaDevAttrMemoryPoolsSupported, gpu));
+    return fallback;
+}
+
+struct ShmemConfigSlot {
+    std::atomic<uintptr_t> fn{0};
+    int gpu = -1;
+    std::atomic<size_t> bytes{0};
+};
+constexpr size_t kShmemConfigSlots = 256;
+ShmemConfigSlot g_shmem_config_cache[kShmemConfigSlots];
+std::mutex g_shmem_config_mutex;
+
+struct OccupancySlot {
+    std::atomic<uintptr_t> fn{0};
+    int gpu = -1;
+    int threads = 0;
+    size_t bytes = 0;
+    int active = 0;
+};
+constexpr size_t kOccupancySlots = 128;
+OccupancySlot g_occupancy_cache[kOccupancySlots];
+std::mutex g_occupancy_mutex;
+
+inline size_t HashKernelKey(uintptr_t fn, int gpu, size_t extra)
+{
+    uintptr_t h = fn ^ (uintptr_t(gpu + 1) * 0x9e3779b97f4a7c15ULL) ^
+                  (extra * 0xbf58476d1ce4e5b9ULL);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return static_cast<size_t>(h);
+}
+
+inline int GetCachedMaxActiveBlocks(const void* kernel, int threads,
+                                    size_t shared_bytes, int gpu)
+{
+    const uintptr_t fn = reinterpret_cast<uintptr_t>(kernel);
+    const size_t mask = kOccupancySlots - 1;
+    const size_t start =
+        HashKernelKey(fn, gpu, shared_bytes ^ (size_t(threads) << 32)) & mask;
+    for (size_t probe = 0; probe < kOccupancySlots; ++probe) {
+        const auto& slot = g_occupancy_cache[(start + probe) & mask];
+        const uintptr_t cur = slot.fn.load(std::memory_order_acquire);
+        if (cur == 0) break;
+        if (cur == fn && slot.gpu == gpu && slot.threads == threads &&
+            slot.bytes == shared_bytes) {
+            return slot.active;
+        }
+    }
+    int active = 0;
+    CuSafeCall(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &active, kernel, threads, shared_bytes));
+    std::lock_guard<std::mutex> lock(g_occupancy_mutex);
+    for (size_t probe = 0; probe < kOccupancySlots; ++probe) {
+        auto& slot = g_occupancy_cache[(start + probe) & mask];
+        const uintptr_t cur = slot.fn.load(std::memory_order_relaxed);
+        if (cur == fn && slot.gpu == gpu && slot.threads == threads &&
+            slot.bytes == shared_bytes) {
+            return slot.active;
+        }
+        if (cur == 0) {
+            slot.gpu = gpu;
+            slot.threads = threads;
+            slot.bytes = shared_bytes;
+            slot.active = active;
+            slot.fn.store(fn, std::memory_order_release);
+            break;
+        }
+    }
+    return active;
+}
+
+}  // namespace
+
+template <class Kernel>
+inline void ConfigureGateSharedMemory(Kernel kernel, size_t shared_bytes,
+                                      int gpu = -1, int min_blocks = 2)
+{
+    if (gpu < 0) CuSafeCall(cudaGetDevice(&gpu));
+    const uintptr_t fn = reinterpret_cast<uintptr_t>(kernel);
+    const size_t cache_tag = shared_bytes | (static_cast<size_t>(min_blocks) << 48);
+    const size_t mask = kShmemConfigSlots - 1;
+    const size_t start = HashKernelKey(fn, gpu, 0) & mask;
+    for (size_t probe = 0; probe < kShmemConfigSlots; ++probe) {
+        const auto& slot = g_shmem_config_cache[(start + probe) & mask];
+        const uintptr_t cur = slot.fn.load(std::memory_order_acquire);
+        if (cur == 0) break;
+        if (cur == fn && slot.gpu == gpu) {
+            if (slot.bytes.load(std::memory_order_acquire) == cache_tag)
+                return;
+            break;
+        }
+    }
+
+    auto apply_attrs = [&]() {
+        CuSafeCall(cudaFuncSetAttribute(
+            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            shared_bytes));
+#if !defined(CUFHE_USE_HIP)
+        const size_t sm_shared =
+            shared_bytes * static_cast<size_t>(min_blocks > 0 ? min_blocks : 1);
+        if (sm_shared > 131072) {
+            cudaFuncSetAttribute(
+                kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                cudaSharedmemCarveoutMaxShared);
+        }
+        else if (sm_shared > 98304) {
+            cudaFuncSetAttribute(
+                kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 70);
+        }
+        else if (sm_shared > 49152) {
+            cudaFuncSetAttribute(
+                kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 55);
+        }
+        else if (sm_shared >= 16384) {
+            cudaFuncSetAttribute(
+                kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 35);
+        }
+#endif
+    };
+
+    std::lock_guard<std::mutex> lock(g_shmem_config_mutex);
+    for (size_t probe = 0; probe < kShmemConfigSlots; ++probe) {
+        auto& slot = g_shmem_config_cache[(start + probe) & mask];
+        const uintptr_t cur = slot.fn.load(std::memory_order_relaxed);
+        if (cur == fn && slot.gpu == gpu &&
+            slot.bytes.load(std::memory_order_relaxed) == cache_tag) {
+            return;
+        }
+        if (cur == 0 || (cur == fn && slot.gpu == gpu)) {
+            apply_attrs();
+            slot.gpu = gpu;
+            slot.bytes.store(cache_tag, std::memory_order_release);
+            slot.fn.store(fn, std::memory_order_release);
+            return;
+        }
+    }
+
+    apply_attrs();
+}
+
 template <class brP, class iksP>
 __global__
-__launch_bounds__(NUM_THREAD4HOMGATE<typename brP::targetP>, MIN_BLOCKS4HOMGATE<typename brP::targetP>) void __Bootstrap__(
+__launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>, MIN_BLOCKS4HOMGATE<typename brP::targetP>) void __Bootstrap__(
     typename iksP::targetP::T* const out,
     const typename brP::domainP::T* const in, const typename brP::targetP::T mu,
     const NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const bk,
@@ -1063,7 +1275,7 @@ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP::targetP>, MIN_BLOCKS4HOMGATE<
         typename brP::targetP::T tlwe[(brP::targetP::k + 1) * brP::targetP::n];
 
 #if defined(USE_CUDA_PAIRED_NTT_WARP) && !defined(USE_FFT) && \
-    defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr size_t prepared_bytes =
         ((iksP::domainP::k * iksP::domainP::n -
           (use_subset_key_switch<iksP> ? iksP::targetP::k * iksP::targetP::n : 0)) *
@@ -1073,7 +1285,7 @@ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP::targetP>, MIN_BLOCKS4HOMGATE<
         extern __shared__ char generic_scratch[];
         __BlindRotate__<brP, false, false, 0, true, /*KeySwitchAfter31=*/true>(
             tlwe, in, mu, bk, ntt);
-        KeySwitchPrepared32<iksP, NUM_THREAD4HOMGATE<typename brP::targetP>, true>(
+        KeySwitchPrepared32<iksP, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>, true>(
             out, tlwe, ksk, reinterpret_cast<uint32_t*>(generic_scratch));
     } else
 #endif
@@ -1099,7 +1311,7 @@ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP::targetP>, MIN_BLOCKS4HOMGATE<
 // }
 
 template <class P>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename P:: targetP>, MIN_BLOCKS4HOMGATE<typename P:: targetP>) void __BlindRotateGlobal__(TFHEpp::lvl1param::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename P:: targetP>, MIN_BLOCKS4HOMGATE<typename P:: targetP>) void __BlindRotateGlobal__(TFHEpp::lvl1param::T* const
                                                      out,
                                                  const TFHEpp::lvl0param::
                                                      T* const in,
@@ -1172,7 +1384,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<TFHEpp:: lvl1param>, MIN_BLOCKS4
 #endif
 
 #if defined(USE_CUDA_PAIRED_NTT_WARP) && !defined(USE_FFT) && !defined(USE_KEY_BUNDLE) && \
-    defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr size_t prepared_bytes =
         ((lvl10param::domainP::k * lvl10param::domainP::n -
           (use_subset_key_switch<lvl10param> ? lvl10param::targetP::k * lvl10param::targetP::n : 0)) *
@@ -1214,7 +1426,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<TFHEpp:: lvl1param>, MIN_BLOCKS4
         Accumulate<lvl01param>(tlwe, sh_acc_ntt, bar, bk + i * trgsw_fft_size,
                                ntt);
 #else
-#if defined(USE_CUDA_PAIRED_NTT_WARP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(USE_CUDA_PAIRED_NTT_WARP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         AccumulateLegacyPairedNTT<lvl01param>(tlwe, sh_acc_ntt, bar,
 #else
         Accumulate<lvl01param>(tlwe, sh_acc_ntt, bar,
@@ -1315,16 +1527,19 @@ __device__ inline void __KeySwitchAfterBlindRotate__(
      (defined(USE_FFT) && defined(USE_BLOCK_BINARY) && __CUDA_ARCH__ == 800)))
     constexpr size_t prepared_bytes =
         (iksP::domainP::k * iksP::domainP::n * iksP::t + 1) * sizeof(uint16_t);
+    constexpr size_t dyn_capacity =
+        ExtractFromTRLWE ? MEM4HOMGATE_BINARY_DYN<typename brP::targetP>
+                         : MEM4HOMGATE_DYN<typename brP::targetP>;
     if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param> &&
-                  prepared_bytes <= MEM4HOMGATE_DYN<typename brP::targetP>) {
-        KeySwitchPrepared16<iksP, NUM_THREAD4HOMGATE<typename brP::targetP>,
+                  prepared_bytes <= dyn_capacity) {
+        KeySwitchPrepared16<iksP, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                             ExtractFromTRLWE>(
             out, input, ksk, reinterpret_cast<uint16_t*>(dyn_sh));
     } else if constexpr (std::is_same_v<iksP, TFHEpp::lvl10param> &&
         ((iksP::domainP::k * iksP::domainP::n -
           (use_subset_key_switch<iksP> ? iksP::targetP::k * iksP::targetP::n : 0)) *
-             iksP::t + 1) * sizeof(uint32_t) <= MEM4HOMGATE_DYN<typename brP::targetP>) {
-        KeySwitchPrepared32<iksP, NUM_THREAD4HOMGATE<typename brP::targetP>, ExtractFromTRLWE>(
+             iksP::t + 1) * sizeof(uint32_t) <= dyn_capacity) {
+        KeySwitchPrepared32<iksP, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>, ExtractFromTRLWE>(
             out, input, ksk, reinterpret_cast<uint32_t*>(dyn_sh));
     } else
 #endif
@@ -1349,7 +1564,7 @@ __device__ __forceinline__ void __KeySwitchMuxPreAdd__(
     char* scratch)
 {
 #if defined(USE_HIP_PREPARED_KEYSWITCH) || (defined(USE_CUDA_PAIRED_NTT_WARP) && !defined(USE_FFT) && \
-    defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(CUFHE_USE_HIP))
+    defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP))
     constexpr size_t count = (iksP::domainP::k * iksP::domainP::n -
         (use_subset_key_switch<iksP> ? iksP::targetP::k * iksP::targetP::n : 0)) * iksP::t;
     if constexpr (std::is_same_v<iksP, TFHEpp::lvl10param> &&
@@ -1380,7 +1595,7 @@ constexpr bool USE_RAW_PAIRED_NTT64 =
 template <class brP>
 constexpr size_t MEM4RAWBINARYGATE_DYN =
 #ifdef USE_FFT
-    MEM4HOMGATE_DYN<typename brP::targetP>;
+    MEM4HOMGATE_BINARY_DYN<typename brP::targetP>;
 #else
     MEM4HOMGATE_DYN<typename brP::targetP, false, USE_RAW_PAIRED_NTT64<brP>>;
 #endif
@@ -1407,7 +1622,7 @@ __device__ inline void __HomGate__(typename brP::targetP::T* const out,
 #ifdef USE_FFT
     // No dynamic TRLWE data is live yet. The prepared rows may use the full
     // allocation; the CTA barrier below retires them before rotation starts.
-    constexpr size_t prepared_capacity = MEM4HOMGATE_DYN<typename brP::targetP>;
+    constexpr size_t prepared_capacity = MEM4HOMGATE_BINARY_DYN<typename brP::targetP>;
 #else
     constexpr size_t prepared_capacity = MEM4HOMGATE<typename brP::targetP>;
 #endif
@@ -1417,7 +1632,7 @@ __device__ inline void __HomGate__(typename brP::targetP::T* const out,
             tlwe, in0, in1, ksk, reinterpret_cast<uint32_t*>(dyn_sh));
     } else if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param> &&
                          prepared_count * sizeof(uint16_t) <=
-                             MEM4HOMGATE_DYN<typename brP::targetP>) {
+                             MEM4HOMGATE_BINARY_DYN<typename brP::targetP>) {
         IdentityKeySwitchPreAddPrepared16<iksP, casign, cbsign, offset>(
             tlwe, in0, in1, ksk, reinterpret_cast<uint16_t*>(dyn_sh));
     } else
@@ -1428,7 +1643,7 @@ __device__ inline void __HomGate__(typename brP::targetP::T* const out,
     __syncthreads();
 
 #ifdef USE_FFT
-    constexpr size_t fft_bytes = MEM4HOMGATE<typename brP::targetP>;
+    constexpr size_t fft_bytes = MEM4HOMGATE_BINARY<typename brP::targetP>;
 #else
     constexpr size_t fft_bytes = MEM4HOMGATE<typename brP::targetP, StageMonomials64, PairUnstaged64>;
 #endif
@@ -1453,7 +1668,7 @@ __device__ inline void __HomGate__(typename iksP::targetP::T* const out,
                                    const CuNTTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8> ntt)
 {
     extern __shared__ char dyn_sh[];
-    constexpr size_t fft_bytes = MEM4HOMGATE<typename brP::targetP>;
+    constexpr size_t fft_bytes = MEM4HOMGATE_BINARY<typename brP::targetP>;
     typename brP::targetP::T* trlwe =
         reinterpret_cast<typename brP::targetP::T*>(dyn_sh + fft_bytes);
 
@@ -1461,12 +1676,17 @@ __device__ inline void __HomGate__(typename iksP::targetP::T* const out,
 #if defined(USE_BLOCK_BINARY) && !defined(USE_FFT) && (!defined(CUFHE_USE_HIP) || defined(USE_HIP_OUTPUT_EXPONENT_CACHE))
     if constexpr (CacheOutputExponents && std::is_same_v<brP, TFHEpp::lvl02param> &&
                   std::is_same_v<typename iksP::targetP, typename brP::domainP>) {
-        __BlindRotatePreAdd__<brP, casign, cbsign, offset, true, true, true>(
+        __BlindRotatePreAdd__<brP, casign, cbsign, offset, true, true, true, true,
+                              USE_PAIRED_NTT64<typename brP::targetP>>(
             trlwe, in0, in1, bk, ntt, out);
     } else
 #endif
     {
-        __BlindRotatePreAdd__<brP, casign, cbsign, offset, true, true>(
+        __BlindRotatePreAdd__<brP, casign, cbsign, offset, true, true, false, false
+#ifndef USE_FFT
+                              , USE_PAIRED_NTT64<typename brP::targetP>
+#endif
+                              >(
             trlwe, in0, in1, bk, ntt);
     }
 
@@ -1494,7 +1714,7 @@ __device__ inline void __HomGateKeyBundle__(
     __syncthreads();
 
     extern __shared__ char dyn_sh[];
-    constexpr size_t fft_bytes = MEM4HOMGATE<typename brP::targetP>;
+    constexpr size_t fft_bytes = MEM4HOMGATE_BINARY<typename brP::targetP>;
     typename brP::targetP::T* trlwe =
         reinterpret_cast<typename brP::targetP::T*>(dyn_sh + fft_bytes);
 
@@ -1517,7 +1737,7 @@ __device__ inline void __HomGateKeyBundle__(
     const CuNTTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8> ntt)
 {
     extern __shared__ char dyn_sh[];
-    constexpr size_t fft_bytes = MEM4HOMGATE<typename brP::targetP>;
+    constexpr size_t fft_bytes = MEM4HOMGATE_BINARY<typename brP::targetP>;
     typename brP::targetP::T* trlwe =
         reinterpret_cast<typename brP::targetP::T*>(dyn_sh + fft_bytes);
 
@@ -1538,7 +1758,7 @@ __device__ inline void __HomGateKeyBundle__(
 template <class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ,
           class iksP = TFHEpp::lvl10param>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NandBootstrap__(typename iksP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NandBootstrap__(typename iksP::targetP::T* const
                                                  out,
                                              const typename brP::domainP::
                                                  T* const in0,
@@ -1557,7 +1777,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 template <class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ,
           class iksP = TFHEpp::lvl10param>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NorBootstrap__(typename iksP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NorBootstrap__(typename iksP::targetP::T* const
                                                 out,
                                             const typename brP::domainP::
                                                 T* const in0,
@@ -1576,7 +1796,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 template <class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ,
           class iksP = TFHEpp::lvl10param>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __XnorBootstrap__(typename iksP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __XnorBootstrap__(typename iksP::targetP::T* const
                                                  out,
                                              const typename brP::domainP::
                                                  T* const in0,
@@ -1595,7 +1815,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 template <class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ,
           class iksP = TFHEpp::lvl10param>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndBootstrap__(typename iksP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndBootstrap__(typename iksP::targetP::T* const
                                                 out,
                                             const typename brP::domainP::
                                                 T* const in0,
@@ -1614,7 +1834,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 template <class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ,
           class iksP = TFHEpp::lvl10param>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrBootstrap__(typename iksP::targetP::T* const out,
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrBootstrap__(typename iksP::targetP::T* const out,
                                            const typename brP::domainP::T* const
                                                in0,
                                            const typename brP::domainP::T* const
@@ -1632,7 +1852,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 template <class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ,
           class iksP = TFHEpp::lvl10param>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __XorBootstrap__(typename iksP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __XorBootstrap__(typename iksP::targetP::T* const
                                                 out,
                                             const typename brP::domainP::
                                                 T* const in0,
@@ -1651,7 +1871,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 template <class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ,
           class iksP = TFHEpp::lvl10param>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndNYBootstrap__(typename iksP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndNYBootstrap__(typename iksP::targetP::T* const
                                                   out,
                                               const typename brP::domainP::
                                                   T* const in0,
@@ -1670,7 +1890,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 template <class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ,
           class iksP = TFHEpp::lvl10param>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndYNBootstrap__(typename iksP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndYNBootstrap__(typename iksP::targetP::T* const
                                                   out,
                                               const typename brP::domainP::
                                                   T* const in0,
@@ -1689,7 +1909,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 template <class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ,
           class iksP = TFHEpp::lvl10param>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrNYBootstrap__(typename iksP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrNYBootstrap__(typename iksP::targetP::T* const
                                                  out,
                                              const typename brP::domainP::
                                                  T* const in0,
@@ -1708,7 +1928,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 template <class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ,
           class iksP = TFHEpp::lvl10param>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrYNBootstrap__(typename iksP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrYNBootstrap__(typename iksP::targetP::T* const
                                                  out,
                                              const typename brP::domainP::
                                                  T* const in0,
@@ -1726,7 +1946,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 // Mux(inc,in1,in0) = inc?in1:in0 = inc&in1 + (!inc)&in0
 template <class brP, typename brP::targetP::T μ, class iksP>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __MuxBootstrap__(typename iksP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __MuxBootstrap__(typename iksP::targetP::T* const
                                                 out,
                                             const typename brP::domainP::
                                                 T* const inc,
@@ -1741,7 +1961,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
                                                 ntt)
 {
     extern __shared__ char dyn_sh[];
-#if !defined(USE_FFT) && (defined(USE_HIP_SCALAR_MONOMIAL_CACHE64) || (!defined(CUFHE_USE_HIP) && defined(CUFHE_WARP_TRANSFORM_TAIL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890))
+#if !defined(USE_FFT) && (defined(USE_HIP_SCALAR_MONOMIAL_CACHE64) || (!defined(CUFHE_USE_HIP) && defined(CUFHE_WARP_TRANSFORM_TAIL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800))
     // Preserve all original inputs through both rotations; no output workspace.
     constexpr bool adjacent64 =
         std::is_same_v<brP, TFHEpp::lvl02param> && UseWarpNTTTail<64>;
@@ -1774,7 +1994,10 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
         reinterpret_cast<typename brP::targetP::T*>(dyn_sh);
 
     if constexpr (low_lds) {
-        typename brP::targetP::T saved[2 * brP::targetP::k + 1];
+        typename brP::targetP::T saved[
+            (brP::targetP::k * brP::targetP::n +
+             NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>) /
+            NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP> + 1];
         __SampleExtractToRegisters__<typename brP::targetP, 0>(saved, trlwe1);
         __syncthreads();
 
@@ -1818,7 +2041,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 // NMux(inc,in1,in0) = !(inc?in1:in0) = !(inc&in1 + (!inc)&in0)
 template <class brP, typename brP::targetP::T μ, class iksP>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NMuxBootstrap__(typename iksP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NMuxBootstrap__(typename iksP::targetP::T* const
                                                  out,
                                              const typename brP::domainP::
                                                  T* const inc,
@@ -1833,7 +2056,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
                                                  ntt)
 {
     extern __shared__ char dyn_sh[];
-#if !defined(USE_FFT) && (defined(USE_HIP_SCALAR_MONOMIAL_CACHE64) || (!defined(CUFHE_USE_HIP) && defined(CUFHE_WARP_TRANSFORM_TAIL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890))
+#if !defined(USE_FFT) && (defined(USE_HIP_SCALAR_MONOMIAL_CACHE64) || (!defined(CUFHE_USE_HIP) && defined(CUFHE_WARP_TRANSFORM_TAIL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800))
     // Preserve all original inputs through both rotations; no output workspace.
     constexpr bool adjacent64 =
         std::is_same_v<brP, TFHEpp::lvl02param> && UseWarpNTTTail<64>;
@@ -1866,7 +2089,10 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
         reinterpret_cast<typename brP::targetP::T*>(dyn_sh);
 
     if constexpr (low_lds) {
-        typename brP::targetP::T saved[2 * brP::targetP::k + 1];
+        typename brP::targetP::T saved[
+            (brP::targetP::k * brP::targetP::n +
+             NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>) /
+            NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP> + 1];
         __SampleExtractToRegisters__<typename brP::targetP, 0>(saved, trlwe1);
         __syncthreads();
 
@@ -1911,7 +2137,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 // Public NAND batch: each block runs the unchanged scalar fused operation.
 template <class brP, typename brP::targetP::T μ, class iksP>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP::targetP>,
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                             MIN_BLOCKS4HOMGATE<typename brP::targetP>)
 void __NandBootstrapBatch__(
     typename iksP::targetP::T* out, size_t out_stride,
@@ -1940,7 +2166,7 @@ void __NandBootstrapBatch__(
 // All blocks share the evaluation key, while each block owns its TLWE/TRLWE
 // workspace and evaluates an independent ciphertext. No common-mask assumption.
 template <class iksP, class brP, typename brP::targetP::T μ, bool StageMonomials64 = false>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP::targetP>,
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                             MIN_BLOCKS4HOMGATE<typename brP::targetP>)
 void __NandBootstrapBatch__(
     typename brP::targetP::T* out, size_t out_stride,
@@ -1970,7 +2196,7 @@ void __NandBootstrapBatch__(
 // iks br ver.
 template <class iksP = TFHEpp::lvl10param, class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NandBootstrap__(typename brP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NandBootstrap__(typename brP::targetP::T* const
                                                  out,
                                              const typename iksP::domainP::
                                                  T* const in0,
@@ -1989,7 +2215,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 template <class iksP = TFHEpp::lvl10param, class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NorBootstrap__(typename brP::targetP::T* const out,
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NorBootstrap__(typename brP::targetP::T* const out,
                                             const typename iksP::domainP::
                                                 T* const in0,
                                             const typename iksP::domainP::
@@ -2007,7 +2233,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 template <class iksP = TFHEpp::lvl10param, class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __XnorBootstrap__(typename brP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __XnorBootstrap__(typename brP::targetP::T* const
                                                  out,
                                              const typename iksP::domainP::
                                                  T* const in0,
@@ -2026,7 +2252,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 template <class iksP = TFHEpp::lvl10param, class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndBootstrap__(typename brP::targetP::T* const out,
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndBootstrap__(typename brP::targetP::T* const out,
                                             const typename iksP::domainP::
                                                 T* const in0,
                                             const typename iksP::domainP::
@@ -2044,7 +2270,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 template <class iksP = TFHEpp::lvl10param, class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrBootstrap__(typename brP::targetP::T* const out,
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrBootstrap__(typename brP::targetP::T* const out,
                                            const typename iksP::domainP::
                                                T* const in0,
                                            const typename iksP::domainP::
@@ -2062,7 +2288,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 template <class iksP = TFHEpp::lvl10param, class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __XorBootstrap__(typename brP::targetP::T* const out,
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __XorBootstrap__(typename brP::targetP::T* const out,
                                             const typename iksP::domainP::
                                                 T* const in0,
                                             const typename iksP::domainP::
@@ -2080,7 +2306,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 template <class iksP = TFHEpp::lvl10param, class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndNYBootstrap__(typename brP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndNYBootstrap__(typename brP::targetP::T* const
                                                   out,
                                               const typename iksP::domainP::
                                                   T* const in0,
@@ -2099,7 +2325,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 template <class iksP = TFHEpp::lvl10param, class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndYNBootstrap__(typename brP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __AndYNBootstrap__(typename brP::targetP::T* const
                                                   out,
                                               const typename iksP::domainP::
                                                   T* const in0,
@@ -2118,7 +2344,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 template <class iksP = TFHEpp::lvl10param, class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrNYBootstrap__(typename brP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrNYBootstrap__(typename brP::targetP::T* const
                                                  out,
                                              const typename iksP::domainP::
                                                  T* const in0,
@@ -2137,7 +2363,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 template <class iksP = TFHEpp::lvl10param, class brP = TFHEpp::lvl01param,
           typename brP::targetP::T μ = TFHEpp::lvl1param::μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrYNBootstrap__(typename brP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __OrYNBootstrap__(typename brP::targetP::T* const
                                                  out,
                                              const typename iksP::domainP::
                                                  T* const in0,
@@ -2260,7 +2486,10 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
         reinterpret_cast<typename brP::targetP::T*>(dyn_sh);
 
     if constexpr (low_lds) {
-        typename brP::targetP::T saved[2 * brP::targetP::k + 1];
+        typename brP::targetP::T saved[
+            (brP::targetP::k * brP::targetP::n +
+             NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>) /
+            NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP> + 1];
         __SampleExtractToRegisters__<typename brP::targetP, 0>(saved, trlwe1);
         __syncthreads();
 
@@ -2328,7 +2557,10 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
         reinterpret_cast<typename brP::targetP::T*>(dyn_sh);
 
     if constexpr (low_lds) {
-        typename brP::targetP::T saved[2 * brP::targetP::k + 1];
+        typename brP::targetP::T saved[
+            (brP::targetP::k * brP::targetP::n +
+             NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>) /
+            NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP> + 1];
         __SampleExtractToRegisters__<typename brP::targetP, 0>(saved, trlwe1);
         __syncthreads();
 
@@ -2488,7 +2720,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 template <class P>
 __global__
-__launch_bounds__(NUM_THREAD4HOMGATE<TFHEpp::lvl1param>, MIN_BLOCKS4HOMGATE<TFHEpp::lvl1param>) void __CopyBootstrap__(
+__launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<TFHEpp::lvl1param>, MIN_BLOCKS4HOMGATE<TFHEpp::lvl1param>) void __CopyBootstrap__(
     typename P::T* const out, const typename P::T* const in)
 {
     const uint tid = ThisThreadRankInBlock();
@@ -2499,7 +2731,7 @@ __launch_bounds__(NUM_THREAD4HOMGATE<TFHEpp::lvl1param>, MIN_BLOCKS4HOMGATE<TFHE
 
 template <class P>
 __global__
-__launch_bounds__(NUM_THREAD4HOMGATE<TFHEpp::lvl1param>, MIN_BLOCKS4HOMGATE<TFHEpp::lvl1param>) void __NotBootstrap__(
+__launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<TFHEpp::lvl1param>, MIN_BLOCKS4HOMGATE<TFHEpp::lvl1param>) void __NotBootstrap__(
     typename P::T* const out, const typename P::T* const in)
 {
     const uint tid = ThisThreadRankInBlock();
@@ -2511,7 +2743,7 @@ __launch_bounds__(NUM_THREAD4HOMGATE<TFHEpp::lvl1param>, MIN_BLOCKS4HOMGATE<TFHE
 // Finish raw MUX/NMux after an AND has written the first partial output.
 // A separate CTA launch keeps each blind rotation's register lifetime local.
 template <class iksP, class brP, typename brP::targetP::T mu, bool Negate>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP::targetP>,
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                             MIN_BLOCKS4HOMGATE<typename brP::targetP>)
 void __RawMuxCombine__(typename brP::targetP::T* out,
     const typename iksP::domainP::T* selector,
@@ -2540,7 +2772,7 @@ void __RawMuxCombine__(typename brP::targetP::T* out,
 
 // Mux(inc,in1,in0) = inc?in1:in0 = inc&in1 + (!inc)&in0
 template <class iksP, class brP, typename brP::targetP::T μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __MuxBootstrap__(typename brP::targetP::T* const out,
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __MuxBootstrap__(typename brP::targetP::T* const out,
                                             const typename iksP::domainP::
                                                 T* const inc,
                                             const typename iksP::domainP::
@@ -2611,7 +2843,7 @@ __global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLO
 
 // NMux(inc,in1,in0) = !(inc?in1:in0) = !(inc&in1 + (!inc)&in0)
 template <class iksP, class brP, typename brP::targetP::T μ>
-__global__ __launch_bounds__(NUM_THREAD4HOMGATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NMuxBootstrap__(typename brP::targetP::T* const
+__global__ __launch_bounds__(NUM_THREAD4BLOCKBINARY_GATE<typename brP:: targetP>, MIN_BLOCKS4HOMGATE<typename brP:: targetP>) void __NMuxBootstrap__(typename brP::targetP::T* const
                                                  out,
                                              const typename iksP::domainP::
                                                  T* const inc,
@@ -2686,10 +2918,9 @@ void Bootstrap(TFHEpp::lvl0param::T* const out,
                const cudaStream_t st, const int gpuNum)
 {
     constexpr size_t shared_bytes = MEM4HOMGATE<TFHEpp::lvl1param>;
-    CuSafeCall(cudaFuncSetAttribute(__Bootstrap__<lvl01param, lvl10param>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+    ConfigureGateSharedMemory(__Bootstrap__<lvl01param, lvl10param>, shared_bytes);
     __Bootstrap__<lvl01param, lvl10param>
-        <<<1, NUM_THREAD4HOMGATE<TFHEpp::lvl1param>, shared_bytes, st>>>(
+        <<<1, NUM_THREAD4BLOCKBINARY_GATE<TFHEpp::lvl1param>, shared_bytes, st>>>(
             out, in, mu, bk_ntts[gpuNum], ksk_devs[gpuNum],
             *ntt_handlers[gpuNum]);
     CuCheckError();
@@ -2702,8 +2933,7 @@ void CMUXNTTkernel(TFHEpp::lvl1param::T* const res, const NTTValue* const cs,
 {
     constexpr size_t shmem_size =
         (TFHEpp::lvl1param::k + 2) * TFHEpp::lvl1param::n * sizeof(NTTValue);
-    cudaFuncSetAttribute(
-        __CMUXNTT__, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size);
+    ConfigureGateSharedMemory(__CMUXNTT__, shmem_size);
     __CMUXNTT__<<<1, NUM_THREAD4HOMGATE<TFHEpp::lvl1param>, shmem_size, st>>>(
         res, cs, c1, c0, *ntt_handlers[gpuNum]);
     CuCheckError();
@@ -2714,11 +2944,9 @@ void BootstrapTLWE2TRLWE(TFHEpp::lvl1param::T* const out,
                          const lvl1param::T mu, const cudaStream_t st,
                          const int gpuNum)
 {
-    cudaFuncSetAttribute(__BlindRotateGlobal__<TFHEpp::lvl01param>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4HOMGATE<TFHEpp::lvl1param>);
+    ConfigureGateSharedMemory(__BlindRotateGlobal__<TFHEpp::lvl01param>, MEM4HOMGATE<TFHEpp::lvl1param>);
     __BlindRotateGlobal__<TFHEpp::lvl01param>
-        <<<1, NUM_THREAD4HOMGATE<TFHEpp::lvl1param>,
+        <<<1, NUM_THREAD4BLOCKBINARY_GATE<TFHEpp::lvl1param>,
            MEM4HOMGATE<TFHEpp::lvl1param>, st>>>(out, in, mu, bk_ntts[gpuNum],
 #ifdef USE_KEY_BUNDLE
                                                  one_trgsw_ntt_devs[gpuNum],
@@ -2741,9 +2969,7 @@ void SEIandBootstrap2TRLWE(TFHEpp::lvl1param::T* const out,
         (lvl1param::k + 2 + lvl1param::k + 1) * lvl1param::n +
         (lvl0param::n + 1) / 2 + 1;
     constexpr size_t shmem_size = shmem_elems * sizeof(NTTValue);
-    cudaFuncSetAttribute(__SEIandBootstrap2TRLWE__,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         shmem_size);
+    ConfigureGateSharedMemory(__SEIandBootstrap2TRLWE__, shmem_size);
     __SEIandBootstrap2TRLWE__<<<1, NUM_THREAD4HOMGATE<TFHEpp::lvl1param>,
                                 shmem_size, st>>>(
         out, in, mu, bk_ntts[gpuNum], ksk_devs[gpuNum],
@@ -2760,6 +2986,30 @@ bool TryCooperativeScalarNand(TFHEpp::lvl0param::T*,
     const TFHEpp::lvl0param::T*, const TFHEpp::lvl0param::T*, cudaStream_t, int);
 bool TryCooperativeScalarNand(TFHEpp::lvl2param::T*,
     const TFHEpp::lvl2param::T*, const TFHEpp::lvl2param::T*, cudaStream_t, int);
+#if !defined(CUFHE_USE_HIP)
+template <bool Public>
+bool TryCooperativeLvl1NandBatch(
+    std::conditional_t<Public, TFHEpp::lvl0param::T, TFHEpp::lvl1param::T>* out,
+    size_t out_stride,
+    const std::conditional_t<Public, TFHEpp::lvl0param::T, TFHEpp::lvl1param::T>* in0,
+    size_t in0_stride,
+    const std::conditional_t<Public, TFHEpp::lvl0param::T, TFHEpp::lvl1param::T>* in1,
+    size_t in1_stride,
+    uint32_t count, cudaStream_t stream, int gpu);
+#endif
+}
+#endif
+#if defined(CUFHE_COOPERATIVE_FFT_NAND) && defined(USE_CUDA_COOPERATIVE_SCALAR)
+namespace {
+template <class brP, class iksP, bool Public>
+bool TryCooperativeFFTNandBatch(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* out,
+    size_t out_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in0,
+    size_t in0_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in1,
+    size_t in1_stride,
+    uint32_t count, cudaStream_t stream, int gpu);
 }
 #endif
 
@@ -2778,6 +3028,30 @@ void NandBootstrap(typename iksP::targetP::T* const out,
 #endif
                   μ == brP::targetP::μ) {
         if (TryCooperativeScalarNand(out, in0, in1, st, gpuNum)) return;
+    }
+#if !defined(CUFHE_USE_HIP)
+    if constexpr (std::is_same_v<iksP, TFHEpp::lvl10param> &&
+                  std::is_same_v<brP, TFHEpp::lvl01param> &&
+                  USE_PAIRED_NTT<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        constexpr size_t elements = brP::domainP::k * brP::domainP::n + 1;
+        if (TryCooperativeLvl1NandBatch<true>(
+                out, elements, in0, elements, in1, elements, 1, st, gpuNum))
+            return;
+    }
+#endif
+#endif
+#if defined(CUFHE_COOPERATIVE_FFT_NAND) && defined(USE_CUDA_COOPERATIVE_SCALAR)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<typename brP::targetP> &&
+                  μ == brP::targetP::μ &&
+                  ((std::is_same_v<brP, TFHEpp::lvl02param> &&
+                    std::is_same_v<iksP, TFHEpp::lvl20param>) ||
+                   (std::is_same_v<brP, TFHEpp::lvl01param> &&
+                    std::is_same_v<iksP, TFHEpp::lvl10param>))) {
+        constexpr size_t elements = brP::domainP::k * brP::domainP::n + 1;
+        if (TryCooperativeFFTNandBatch<brP, iksP, true>(
+                out, elements, in0, elements, in1, elements, 1, st, gpuNum))
+            return;
     }
 #endif
 
@@ -2805,20 +3079,19 @@ void NandBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__NandBootstrap__<brP, brP::targetP::μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4HOMGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__NandBootstrap__<brP, brP::targetP::μ, iksP>,
+                              MEM4HOMGATE_BINARY_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __NandBootstrap__<brP, μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __NandBootstrap__<brP, μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
     }
@@ -2850,6 +3123,30 @@ void NandBootstrap(typename brP::targetP::T* const out,
                   μ == brP::targetP::μ) {
         if (TryCooperativeScalarNand(out, in0, in1, st, gpuNum)) return;
     }
+#if !defined(CUFHE_USE_HIP)
+    if constexpr (std::is_same_v<iksP, TFHEpp::lvl10param> &&
+                  std::is_same_v<brP, TFHEpp::lvl01param> &&
+                  USE_PAIRED_NTT<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        constexpr size_t elements = brP::targetP::k * brP::targetP::n + 1;
+        if (TryCooperativeLvl1NandBatch<false>(
+                out, elements, in0, elements, in1, elements, 1, st, gpuNum))
+            return;
+    }
+#endif
+#endif
+#if defined(CUFHE_COOPERATIVE_FFT_NAND) && defined(USE_CUDA_COOPERATIVE_SCALAR)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<typename brP::targetP> &&
+                  μ == brP::targetP::μ &&
+                  ((std::is_same_v<brP, TFHEpp::lvl02param> &&
+                    std::is_same_v<iksP, TFHEpp::lvl20param>) ||
+                   (std::is_same_v<brP, TFHEpp::lvl01param> &&
+                    std::is_same_v<iksP, TFHEpp::lvl10param>))) {
+        constexpr size_t elements = brP::targetP::k * brP::targetP::n + 1;
+        if (TryCooperativeFFTNandBatch<brP, iksP, false>(
+                out, elements, in0, elements, in1, elements, 1, st, gpuNum))
+            return;
+    }
 #endif
 
 #ifdef USE_KEY_BUNDLE
@@ -2876,19 +3173,18 @@ void NandBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__NandBootstrap__<iksP, brP, brP::targetP::μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4RAWBINARYGATE_DYN<brP>);
+    ConfigureGateSharedMemory(__NandBootstrap__<iksP, brP, brP::targetP::μ>,
+                              MEM4RAWBINARYGATE_DYN<brP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __NandBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __NandBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -2922,14 +3218,38 @@ constexpr size_t CoopKeyWords = size_t(CoopRows) * (CoopTarget::k + 1) * CoopN;
 constexpr size_t CoopScratchBytes =
     (CoopRows + 1) * (CoopTarget::k + 1) * CoopN * sizeof(CoopWord) +
     CoopBR::domainP::n * sizeof(CoopBR::domainP::T);
-// Exponents are uint16_t; round the next sample's state up to uint64_t alignment.
+// Exponents are uint16_t; round the next sample's state up to 16-byte alignment
+// so 128-bit vector global loads/stores stay aligned for every sample.
 constexpr size_t CoopScratchWords =
-    (CoopScratchBytes + sizeof(CoopWord) - 1) / sizeof(CoopWord);
+    ((CoopScratchBytes + 15) & ~size_t{15}) / sizeof(CoopWord);
 constexpr size_t CoopSharedBytes = 65536;
 static_assert(CoopN == 1024 && CoopTarget::k == 2 && CoopRows == 9 &&
               CoopBR::domainP::ell == 2);
 static_assert(CoopTarget::l == CoopTarget::lₐ &&
               CoopTarget::Bgbit == CoopTarget::Bgₐbit);
+
+#if !defined(CUFHE_USE_HIP)
+__device__ __forceinline__ uint16_t CoopLoadU16CG(const uint16_t* ptr)
+{
+    uint16_t v;
+    asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ ulonglong2 CoopLoadU64x2CG(const uint64_t* ptr)
+{
+    ulonglong2 v;
+    asm volatile("ld.global.cg.v2.u64 {%0, %1}, [%2];"
+                 : "=l"(v.x), "=l"(v.y) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void CoopStoreU64x2CG(uint64_t* ptr, ulonglong2 v)
+{
+    asm volatile("st.global.cg.v2.u64 [%0], {%1, %2};"
+                 :: "l"(ptr), "l"(v.x), "l"(v.y));
+}
+#endif
 
 // Small independent batches trade extra SMs and global partial sums for latency.
 // Every sample has nine row CTAs. All CTAs participate in every grid barrier;
@@ -2986,6 +3306,58 @@ void CooperativeNandBatchKernel(
         (CoopWord{1} << (64 - CoopTarget::l * CoopTarget::Bgbit - 1));
     for (uint32_t block = 0;
          block < CoopBR::domainP::n / CoopBR::domainP::ell; ++block) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP)
+        const uint32_t a0 = CoopLoadU16CG(powers + 2 * block);
+        const uint32_t a1 = CoopLoadU16CG(powers + 2 * block + 1);
+        uint64_t u0, v0;
+        SmallForwardNTT64FusedDecompToRegs<CoopTarget, true, 2, true>(
+            work, state, row, offset, ntt.forward_root_, tid, u0, v0);
+        const bool odd0 = (a0 & 1) != 0;
+        const bool odd1 = (a1 & 1) != 0;
+        const uint64_t x0_u = LoadPairedMonomial64(block_xai_fft_lvl02 + a0 * CoopN + 2 * tid);
+        const uint64_t x1_u = LoadPairedMonomial64(block_xai_fft_lvl02 + a1 * CoopN + 2 * tid);
+        const uint64_t x0_v = odd0 ? (small_ntt::P - 2ULL - x0_u) : x0_u;
+        const uint64_t x1_v = odd1 ? (small_ntt::P - 2ULL - x1_u) : x1_u;
+        const uint64_t d0_u = small_mod64_mult<2>(u0, x0_u);
+        const uint64_t d1_u = small_mod64_mult<2>(u0, x1_u);
+        const uint64_t d0_v = small_mod64_mult<2>(v0, x0_v);
+        const uint64_t d1_v = small_mod64_mult<2>(v0, x1_v);
+        uint64_t self_u = 0, self_v = 0;
+        const size_t row_base = block * 2 * CoopKeyWords +
+            (row * (CoopTarget::k + 1)) * CoopN + 2 * tid;
+#pragma unroll
+        for (int outpoly = 0; outpoly <= CoopTarget::k; ++outpoly) {
+            const size_t index = row_base + outpoly * CoopN;
+            const ulonglong2 k0 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index));
+            const ulonglong2 k1 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + CoopKeyWords));
+            const uint64_t res_u = small_mod64_madd2<2>(d0_u, k0.x, d1_u, k1.x, 0);
+            const uint64_t res_v = small_mod64_madd2<2>(d0_v, k0.y, d1_v, k1.y, 0);
+            if (outpoly == row) {
+                self_u = res_u;
+                self_v = res_v;
+            } else {
+                CoopStoreU64x2CG(
+                    partial + (row * (CoopTarget::k + 1) + outpoly) * CoopN + 2 * tid,
+                    make_ulonglong2(res_u, res_v));
+            }
+        }
+        grid.sync();
+        if (row <= CoopTarget::k) {
+            uint64_t sum_u = self_u, sum_v = self_v;
+#pragma unroll
+            for (int source = 0; source < CoopRows; ++source) {
+                if (source == row) continue;
+                const ulonglong2 p = CoopLoadU64x2CG(
+                    partial + (source * (CoopTarget::k + 1) + row) * CoopN + 2 * tid);
+                sum_u = small_mod64_add<2>(sum_u, p.x);
+                sum_v = small_mod64_add<2>(sum_v, p.y);
+            }
+            SmallInverseNTT64FromRegs<CoopTarget::nbit, 2, true, true>(
+                work, sum_u, sum_v, ntt.inverse_root_, ntt.n_inverse_, tid,
+                state + row * CoopN);
+        }
+        grid.sync();
+#else
         const uint32_t a0 = power_read[2 * block], a1 = power_read[2 * block + 1];
         const int component = row / CoopTarget::l, digit = row % CoopTarget::l;
 #pragma unroll
@@ -3037,6 +3409,7 @@ void CooperativeNandBatchKernel(
             }
         }
         grid.sync();
+#endif
     }
     if (row == 0) {
         if constexpr (Public) {
@@ -3060,7 +3433,7 @@ constexpr size_t CoopThreeScratchBytes =
     (CoopThreeGroups + 1) * (CoopTarget::k + 1) * CoopN * sizeof(CoopWord) +
     CoopBR::domainP::n * sizeof(CoopBR::domainP::T);
 constexpr size_t CoopThreeScratchWords =
-    (CoopThreeScratchBytes + sizeof(CoopWord) - 1) / sizeof(CoopWord);
+    ((CoopThreeScratchBytes + 15) & ~size_t{15}) / sizeof(CoopWord);
 
 template <bool Public, bool Dense = false>
 __global__ __launch_bounds__(CoopThreads, Dense ? 2 : 1)
@@ -3114,6 +3487,98 @@ void CooperativeNandBatchThreeKernel(
         (CoopWord{1} << (64 - CoopTarget::l * CoopTarget::Bgbit - 1));
     for (uint32_t block = 0;
          block < CoopBR::domainP::n / CoopBR::domainP::ell; ++block) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP)
+        const uint32_t a0 = CoopLoadU16CG(powers + 2 * block);
+        const uint32_t a1 = CoopLoadU16CG(powers + 2 * block + 1);
+        const bool odd0 = (a0 & 1) != 0;
+        const bool odd1 = (a1 & 1) != 0;
+        const uint64_t x0_u = LoadPairedMonomial64(block_xai_fft_lvl02 + a0 * CoopN + 2 * tid);
+        const uint64_t x1_u = LoadPairedMonomial64(block_xai_fft_lvl02 + a1 * CoopN + 2 * tid);
+        auto* const work0 = work;
+        auto* const work1 = work + CoopN;
+        auto* const accum_pair = reinterpret_cast<ulonglong2*>(work + 2 * CoopN);
+        const uint32_t first_row = row * 3;
+        {
+            uint64_t u0, v0, u1, v1;
+            SmallForwardNTTPair64FusedDecompToRegs<CoopTarget, true, 2, true, true>(
+                work0, work1, state, first_row, offset, ntt.forward_root_, tid,
+                u0, v0, u1, v1);
+            const uint64_t x0_v = odd0 ? (small_ntt::P - 2ULL - x0_u) : x0_u;
+            const uint64_t x1_v = odd1 ? (small_ntt::P - 2ULL - x1_u) : x1_u;
+            const uint64_t d0_u = small_mod64_mult<2>(u0, x0_u);
+            const uint64_t d1_u = small_mod64_mult<2>(u0, x1_u);
+            const uint64_t d2_u = small_mod64_mult<2>(u1, x0_u);
+            const uint64_t d3_u = small_mod64_mult<2>(u1, x1_u);
+            const uint64_t d0_v = small_mod64_mult<2>(v0, x0_v);
+            const uint64_t d1_v = small_mod64_mult<2>(v0, x1_v);
+            const uint64_t d2_v = small_mod64_mult<2>(v1, x0_v);
+            const uint64_t d3_v = small_mod64_mult<2>(v1, x1_v);
+            const size_t pair_base = block * 2 * CoopKeyWords +
+                (first_row * (CoopTarget::k + 1)) * CoopN + 2 * tid;
+#pragma unroll 1
+            for (int outpoly = 0; outpoly <= CoopTarget::k; ++outpoly) {
+                const size_t index = pair_base + outpoly * CoopN;
+                const ulonglong2 k0 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index));
+                const ulonglong2 k1 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + CoopKeyWords));
+                const ulonglong2 k2 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + (CoopTarget::k + 1) * CoopN));
+                const ulonglong2 k3 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + CoopKeyWords + (CoopTarget::k + 1) * CoopN));
+                const uint64_t res_u = small_mod64_madd4<2>(
+                    d0_u, k0.x, d1_u, k1.x, d2_u, k2.x, d3_u, k3.x, 0);
+                const uint64_t res_v = small_mod64_madd4<2>(
+                    d0_v, k0.y, d1_v, k1.y, d2_v, k2.y, d3_v, k3.y, 0);
+                accum_pair[outpoly * CoopThreads + tid] = make_ulonglong2(res_u, res_v);
+            }
+        }
+        __syncthreads();
+        uint64_t self_u = 0, self_v = 0;
+        {
+            const uint32_t last_row = first_row + 2;
+            uint64_t u0, v0;
+            SmallForwardNTT64FusedDecompToRegs<CoopTarget, true, 2, true>(
+                work0, state, last_row, offset, ntt.forward_root_, tid, u0, v0);
+            const uint64_t x0_v = odd0 ? (small_ntt::P - 2ULL - x0_u) : x0_u;
+            const uint64_t x1_v = odd1 ? (small_ntt::P - 2ULL - x1_u) : x1_u;
+            const uint64_t d0_u = small_mod64_mult<2>(u0, x0_u);
+            const uint64_t d1_u = small_mod64_mult<2>(u0, x1_u);
+            const uint64_t d0_v = small_mod64_mult<2>(v0, x0_v);
+            const uint64_t d1_v = small_mod64_mult<2>(v0, x1_v);
+            const size_t row_base = block * 2 * CoopKeyWords +
+                (last_row * (CoopTarget::k + 1)) * CoopN + 2 * tid;
+#pragma unroll 1
+            for (int outpoly = 0; outpoly <= CoopTarget::k; ++outpoly) {
+                const size_t index = row_base + outpoly * CoopN;
+                const ulonglong2 k0 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index));
+                const ulonglong2 k1 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + CoopKeyWords));
+                const ulonglong2 prev = accum_pair[outpoly * CoopThreads + tid];
+                const uint64_t res_u = small_mod64_madd2<2>(d0_u, k0.x, d1_u, k1.x, prev.x);
+                const uint64_t res_v = small_mod64_madd2<2>(d0_v, k0.y, d1_v, k1.y, prev.y);
+                if (outpoly == row) {
+                    self_u = res_u;
+                    self_v = res_v;
+                } else {
+                    CoopStoreU64x2CG(
+                        partial + (row * (CoopTarget::k + 1) + outpoly) * CoopN + 2 * tid,
+                        make_ulonglong2(res_u, res_v));
+                }
+            }
+        }
+        grid.sync();
+        {
+            uint64_t sum_u = self_u, sum_v = self_v;
+#pragma unroll
+            for (int source = 0; source < CoopThreeGroups; ++source) {
+                if (source == row) continue;
+                const ulonglong2 p = CoopLoadU64x2CG(
+                    partial + (source * (CoopTarget::k + 1) + row) * CoopN + 2 * tid);
+                sum_u = small_mod64_add<2>(sum_u, p.x);
+                sum_v = small_mod64_add<2>(sum_v, p.y);
+            }
+            SmallInverseNTT64FromRegs<CoopTarget::nbit, 2, true, true>(
+                work0, sum_u, sum_v, ntt.inverse_root_, ntt.n_inverse_, tid,
+                state + row * CoopN);
+        }
+        grid.sync();
+#else
         const uint32_t a0 = power_read[2 * block], a1 = power_read[2 * block + 1];
         auto* sums = work + 2 * CoopN;
 #pragma unroll
@@ -3217,6 +3682,7 @@ void CooperativeNandBatchThreeKernel(
             }
         }
         grid.sync();
+#endif
     }
     if (row == 0) {
         if constexpr (Public) {
@@ -3242,7 +3708,7 @@ constexpr size_t CoopTwoScratchBytes =
     (CoopTwoGroups + 1) * (CoopTarget::k + 1) * CoopN * sizeof(CoopWord) +
     CoopBR::domainP::n * sizeof(CoopBR::domainP::T);
 constexpr size_t CoopTwoScratchWords =
-    (CoopTwoScratchBytes + sizeof(CoopWord) - 1) / sizeof(CoopWord);
+    ((CoopTwoScratchBytes + 15) & ~size_t{15}) / sizeof(CoopWord);
 
 template <bool Public, bool Dense = false>
 __global__ __launch_bounds__(CoopThreads, Dense ? 2 : 1)
@@ -3296,6 +3762,118 @@ void CooperativeNandBatchTwoKernel(
         (CoopWord{1} << (64 - CoopTarget::l * CoopTarget::Bgbit - 1));
     for (uint32_t block = 0;
          block < CoopBR::domainP::n / CoopBR::domainP::ell; ++block) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP)
+        const uint32_t a0 = CoopLoadU16CG(powers + 2 * block);
+        const uint32_t a1 = CoopLoadU16CG(powers + 2 * block + 1);
+        const bool odd0 = (a0 & 1) != 0;
+        const bool odd1 = (a1 & 1) != 0;
+        const uint64_t x0_u = LoadPairedMonomial64(block_xai_fft_lvl02 + a0 * CoopN + 2 * tid);
+        const uint64_t x1_u = LoadPairedMonomial64(block_xai_fft_lvl02 + a1 * CoopN + 2 * tid);
+        auto* const work0 = work;
+        auto* const work1 = work + CoopN;
+        auto* const accum_pair = reinterpret_cast<ulonglong2*>(work + 2 * CoopN);
+        const uint32_t base_row = (row == 0) ? 0u : 4u;
+#pragma unroll 1
+        for (int p = 0; p < 2; ++p) {
+            if (p > 0) __syncthreads();
+            const uint32_t first_row = base_row + 2u * p;
+            uint64_t u0, v0, u1, v1;
+            SmallForwardNTTPair64FusedDecompToRegs<CoopTarget, true, 2, true, true>(
+                work0, work1, state, first_row, offset, ntt.forward_root_, tid,
+                u0, v0, u1, v1);
+            const uint64_t x0_v = odd0 ? (small_ntt::P - 2ULL - x0_u) : x0_u;
+            const uint64_t x1_v = odd1 ? (small_ntt::P - 2ULL - x1_u) : x1_u;
+            const uint64_t d0_u = small_mod64_mult<2>(u0, x0_u);
+            const uint64_t d1_u = small_mod64_mult<2>(u0, x1_u);
+            const uint64_t d2_u = small_mod64_mult<2>(u1, x0_u);
+            const uint64_t d3_u = small_mod64_mult<2>(u1, x1_u);
+            const uint64_t d0_v = small_mod64_mult<2>(v0, x0_v);
+            const uint64_t d1_v = small_mod64_mult<2>(v0, x1_v);
+            const uint64_t d2_v = small_mod64_mult<2>(v1, x0_v);
+            const uint64_t d3_v = small_mod64_mult<2>(v1, x1_v);
+            const size_t pair_base = block * 2 * CoopKeyWords +
+                (first_row * (CoopTarget::k + 1)) * CoopN + 2 * tid;
+#pragma unroll 1
+            for (int outpoly = 0; outpoly <= CoopTarget::k; ++outpoly) {
+                const size_t index = pair_base + outpoly * CoopN;
+                const ulonglong2 k0 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index));
+                const ulonglong2 k1 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + CoopKeyWords));
+                const ulonglong2 k2 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + (CoopTarget::k + 1) * CoopN));
+                const ulonglong2 k3 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + CoopKeyWords + (CoopTarget::k + 1) * CoopN));
+                const ulonglong2 prev = (p == 0)
+                    ? make_ulonglong2(0ULL, 0ULL)
+                    : accum_pair[outpoly * CoopThreads + tid];
+                const uint64_t res_u = small_mod64_madd4<2>(
+                    d0_u, k0.x, d1_u, k1.x, d2_u, k2.x, d3_u, k3.x, prev.x);
+                const uint64_t res_v = small_mod64_madd4<2>(
+                    d0_v, k0.y, d1_v, k1.y, d2_v, k2.y, d3_v, k3.y, prev.y);
+                if (row == 0 && p == 1 && outpoly == 2) {
+                    CoopStoreU64x2CG(
+                        partial + (0 * (CoopTarget::k + 1) + 2) * CoopN + 2 * tid,
+                        make_ulonglong2(res_u, res_v));
+                } else {
+                    accum_pair[outpoly * CoopThreads + tid] = make_ulonglong2(res_u, res_v);
+                }
+            }
+        }
+        uint64_t self2_u = 0, self2_v = 0;
+        if (row == 1) {
+            __syncthreads();
+            uint64_t u0, v0;
+            SmallForwardNTT64FusedDecompToRegs<CoopTarget, true, 2, true>(
+                work0, state, 8u, offset, ntt.forward_root_, tid, u0, v0);
+            const uint64_t x0_v = odd0 ? (small_ntt::P - 2ULL - x0_u) : x0_u;
+            const uint64_t x1_v = odd1 ? (small_ntt::P - 2ULL - x1_u) : x1_u;
+            const uint64_t d0_u = small_mod64_mult<2>(u0, x0_u);
+            const uint64_t d1_u = small_mod64_mult<2>(u0, x1_u);
+            const uint64_t d0_v = small_mod64_mult<2>(v0, x0_v);
+            const uint64_t d1_v = small_mod64_mult<2>(v0, x1_v);
+            const size_t row_base = block * 2 * CoopKeyWords +
+                (8u * (CoopTarget::k + 1)) * CoopN + 2 * tid;
+#pragma unroll 1
+            for (int outpoly = 0; outpoly <= CoopTarget::k; ++outpoly) {
+                const size_t index = row_base + outpoly * CoopN;
+                const ulonglong2 k0 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index));
+                const ulonglong2 k1 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + CoopKeyWords));
+                const ulonglong2 prev = accum_pair[outpoly * CoopThreads + tid];
+                const uint64_t res_u = small_mod64_madd2<2>(d0_u, k0.x, d1_u, k1.x, prev.x);
+                const uint64_t res_v = small_mod64_madd2<2>(d0_v, k0.y, d1_v, k1.y, prev.y);
+                if (outpoly == 2) {
+                    self2_u = res_u;
+                    self2_v = res_v;
+                } else {
+                    CoopStoreU64x2CG(
+                        partial + (1 * (CoopTarget::k + 1) + outpoly) * CoopN + 2 * tid,
+                        make_ulonglong2(res_u, res_v));
+                }
+            }
+        }
+        grid.sync();
+        if (row == 0) {
+            const ulonglong2 s0 = accum_pair[tid];
+            const ulonglong2 s1 = accum_pair[CoopThreads + tid];
+            const ulonglong2 p0 = CoopLoadU64x2CG(
+                partial + (1 * (CoopTarget::k + 1) + 0) * CoopN + 2 * tid);
+            const ulonglong2 p1 = CoopLoadU64x2CG(
+                partial + (1 * (CoopTarget::k + 1) + 1) * CoopN + 2 * tid);
+            const uint64_t sum0_u = small_mod64_add<2>(s0.x, p0.x);
+            const uint64_t sum0_v = small_mod64_add<2>(s0.y, p0.y);
+            const uint64_t sum1_u = small_mod64_add<2>(s1.x, p1.x);
+            const uint64_t sum1_v = small_mod64_add<2>(s1.y, p1.y);
+            SmallInverseNTTPair64FromRegs<CoopTarget::nbit, 2, true, true, true>(
+                work0, work1, sum0_u, sum0_v, sum1_u, sum1_v,
+                ntt.inverse_root_, ntt.n_inverse_, tid, state);
+        } else {
+            const ulonglong2 p2 = CoopLoadU64x2CG(
+                partial + (0 * (CoopTarget::k + 1) + 2) * CoopN + 2 * tid);
+            const uint64_t sum2_u = small_mod64_add<2>(self2_u, p2.x);
+            const uint64_t sum2_v = small_mod64_add<2>(self2_v, p2.y);
+            SmallInverseNTT64FromRegs<CoopTarget::nbit, 2, true, true>(
+                work0, sum2_u, sum2_v, ntt.inverse_root_, ntt.n_inverse_, tid,
+                state + 2 * CoopN);
+        }
+        grid.sync();
+#else
         const uint32_t a0 = power_read[2 * block], a1 = power_read[2 * block + 1];
         auto* sums = work + 2 * CoopN;
 #pragma unroll
@@ -3425,6 +4003,7 @@ void CooperativeNandBatchTwoKernel(
             }
         }
         grid.sync();
+#endif
     }
     if (row == 0) {
         if constexpr (Public) {
@@ -3448,7 +4027,7 @@ constexpr size_t CoopFiveScratchBytes =
     (CoopFiveGroups + 1) * (CoopTarget::k + 1) * CoopN * sizeof(CoopWord) +
     CoopBR::domainP::n * sizeof(CoopBR::domainP::T);
 constexpr size_t CoopFiveScratchWords =
-    (CoopFiveScratchBytes + sizeof(CoopWord) - 1) / sizeof(CoopWord);
+    ((CoopFiveScratchBytes + 15) & ~size_t{15}) / sizeof(CoopWord);
 
 template <bool Public, bool Dense = false>
 __global__ __launch_bounds__(CoopThreads, Dense ? 2 : 1)
@@ -3502,6 +4081,97 @@ void CooperativeNandBatchFiveKernel(
         (CoopWord{1} << (64 - CoopTarget::l * CoopTarget::Bgbit - 1));
     for (uint32_t block = 0;
          block < CoopBR::domainP::n / CoopBR::domainP::ell; ++block) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP)
+        const uint32_t a0 = CoopLoadU16CG(powers + 2 * block);
+        const uint32_t a1 = CoopLoadU16CG(powers + 2 * block + 1);
+        const bool odd0 = (a0 & 1) != 0;
+        const bool odd1 = (a1 & 1) != 0;
+        const uint64_t x0_u = LoadPairedMonomial64(block_xai_fft_lvl02 + a0 * CoopN + 2 * tid);
+        const uint64_t x1_u = LoadPairedMonomial64(block_xai_fft_lvl02 + a1 * CoopN + 2 * tid);
+        uint64_t self_u = 0, self_v = 0;
+        if (row == 0) {
+            uint64_t u0, v0;
+            SmallForwardNTT64FusedDecompToRegs<CoopTarget, true, 2, true>(
+                work, state, 0u, offset, ntt.forward_root_, tid, u0, v0);
+            const uint64_t x0_v = odd0 ? (small_ntt::P - 2ULL - x0_u) : x0_u;
+            const uint64_t x1_v = odd1 ? (small_ntt::P - 2ULL - x1_u) : x1_u;
+            const uint64_t d0_u = small_mod64_mult<2>(u0, x0_u);
+            const uint64_t d1_u = small_mod64_mult<2>(u0, x1_u);
+            const uint64_t d0_v = small_mod64_mult<2>(v0, x0_v);
+            const uint64_t d1_v = small_mod64_mult<2>(v0, x1_v);
+            const size_t row_base = block * 2 * CoopKeyWords + 2 * tid;
+#pragma unroll 1
+            for (int outpoly = 0; outpoly <= CoopTarget::k; ++outpoly) {
+                const size_t index = row_base + outpoly * CoopN;
+                const ulonglong2 k0 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index));
+                const ulonglong2 k1 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + CoopKeyWords));
+                const uint64_t res_u = small_mod64_madd2<2>(d0_u, k0.x, d1_u, k1.x, 0);
+                const uint64_t res_v = small_mod64_madd2<2>(d0_v, k0.y, d1_v, k1.y, 0);
+                if (outpoly == 0) {
+                    self_u = res_u;
+                    self_v = res_v;
+                } else {
+                    CoopStoreU64x2CG(
+                        partial + (0 * (CoopTarget::k + 1) + outpoly) * CoopN + 2 * tid,
+                        make_ulonglong2(res_u, res_v));
+                }
+            }
+        } else {
+            const uint32_t first_row = 2u * row - 1u;
+            uint64_t u0, v0, u1, v1;
+            SmallForwardNTTPair64FusedDecompToRegs<CoopTarget, true, 2, true, true>(
+                work, work + CoopN, state, first_row, offset, ntt.forward_root_, tid,
+                u0, v0, u1, v1);
+            const uint64_t x0_v = odd0 ? (small_ntt::P - 2ULL - x0_u) : x0_u;
+            const uint64_t x1_v = odd1 ? (small_ntt::P - 2ULL - x1_u) : x1_u;
+            const uint64_t d0_u = small_mod64_mult<2>(u0, x0_u);
+            const uint64_t d1_u = small_mod64_mult<2>(u0, x1_u);
+            const uint64_t d2_u = small_mod64_mult<2>(u1, x0_u);
+            const uint64_t d3_u = small_mod64_mult<2>(u1, x1_u);
+            const uint64_t d0_v = small_mod64_mult<2>(v0, x0_v);
+            const uint64_t d1_v = small_mod64_mult<2>(v0, x1_v);
+            const uint64_t d2_v = small_mod64_mult<2>(v1, x0_v);
+            const uint64_t d3_v = small_mod64_mult<2>(v1, x1_v);
+            const size_t pair_base = block * 2 * CoopKeyWords +
+                (first_row * (CoopTarget::k + 1)) * CoopN + 2 * tid;
+#pragma unroll 1
+            for (int outpoly = 0; outpoly <= CoopTarget::k; ++outpoly) {
+                const size_t index = pair_base + outpoly * CoopN;
+                const ulonglong2 k0 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index));
+                const ulonglong2 k1 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + CoopKeyWords));
+                const ulonglong2 k2 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + (CoopTarget::k + 1) * CoopN));
+                const ulonglong2 k3 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + CoopKeyWords + (CoopTarget::k + 1) * CoopN));
+                const uint64_t res_u = small_mod64_madd4<2>(
+                    d0_u, k0.x, d1_u, k1.x, d2_u, k2.x, d3_u, k3.x, 0);
+                const uint64_t res_v = small_mod64_madd4<2>(
+                    d0_v, k0.y, d1_v, k1.y, d2_v, k2.y, d3_v, k3.y, 0);
+                if (outpoly == row) {
+                    self_u = res_u;
+                    self_v = res_v;
+                } else {
+                    CoopStoreU64x2CG(
+                        partial + (row * (CoopTarget::k + 1) + outpoly) * CoopN + 2 * tid,
+                        make_ulonglong2(res_u, res_v));
+                }
+            }
+        }
+        grid.sync();
+        if (row <= CoopTarget::k) {
+            uint64_t sum_u = self_u, sum_v = self_v;
+#pragma unroll
+            for (int source = 0; source < CoopFiveGroups; ++source) {
+                if (source == row) continue;
+                const ulonglong2 p = CoopLoadU64x2CG(
+                    partial + (source * (CoopTarget::k + 1) + row) * CoopN + 2 * tid);
+                sum_u = small_mod64_add<2>(sum_u, p.x);
+                sum_v = small_mod64_add<2>(sum_v, p.y);
+            }
+            SmallInverseNTT64FromRegs<CoopTarget::nbit, 2, true, true>(
+                work, sum_u, sum_v, ntt.inverse_root_, ntt.n_inverse_, tid,
+                state + row * CoopN);
+        }
+        grid.sync();
+#else
         const uint32_t a0 = power_read[2 * block], a1 = power_read[2 * block + 1];
         auto* sums = work + 2 * CoopN;
 #pragma unroll
@@ -3605,6 +4275,7 @@ void CooperativeNandBatchFiveKernel(
             }
         }
         grid.sync();
+#endif
     }
     if (row == 0) {
         if constexpr (Public) {
@@ -3693,8 +4364,8 @@ bool TryCooperativeNandBatch(
     const CoopIO<Public>* in1, size_t in1_stride,
     uint32_t count, cudaStream_t stream, int gpu)
 {
-    cudaDeviceProp prop{};
-    CuSafeCall(cudaGetDeviceProperties(&prop, gpu));
+    const auto& dev_info = GetCachedDeviceInfo(gpu);
+    const cudaDeviceProp& prop = dev_info.prop;
     // Restrict this schedule to the Ampere/Ada configurations tested here.
     if (!CooperativeDeviceSupported(prop) ||
         count > uint32_t(Public ? 2 * prop.multiProcessorCount / CoopThreeGroups :
@@ -3704,9 +4375,7 @@ bool TryCooperativeNandBatch(
 #ifndef CUFHE_USE_HIP
     if constexpr (Public) if (prop.minor != 0) return false;
 #endif
-    int pools = 0;
-    CuSafeCall(cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, gpu));
-    if (!pools) return false;
+    if (!dev_info.mem_pools_supported) return false;
     // SM80 measurements favor two resident CTAs only when the extra row
     // groups outweigh the tighter register budget. Keep the latency schedule
     // for smaller batches and the measured one-CTA schedule between windows.
@@ -3765,11 +4434,9 @@ bool TryCooperativeNandBatch(
     const size_t shared_bytes = dense ? 40960 : CoopSharedBytes;
 #endif
     // Query residency with the actual shared-memory reservation on this GPU.
-    CuSafeCall(cudaFuncSetAttribute(kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
-    int active = 0;
-    CuSafeCall(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &active, kernel, CoopThreads, shared_bytes));
+    ConfigureGateSharedMemory(kernel, shared_bytes, gpu, dense ? 2 : 1);
+    const int active =
+        GetCachedMaxActiveBlocks(kernel, CoopThreads, shared_bytes, gpu);
     if (active == 0 || count > uint32_t(active * prop.multiProcessorCount / groups) ||
         !cooperative_scratch_pools.at(gpu)) return false;
 
@@ -3792,6 +4459,231 @@ bool TryCooperativeNandBatch(
     CuSafeCall(release);
     return true;
 }
+#if !defined(CUFHE_USE_HIP)
+using CoopLvl1Target = TFHEpp::lvl1param;
+using CoopLvl1BR = TFHEpp::lvl01param;
+using CoopLvl1KS = TFHEpp::lvl10param;
+using CoopLvl1Word = CoopLvl1Target::T;
+template <bool Public>
+using CoopLvl1IO = std::conditional_t<Public, CoopLvl1BR::domainP::T, CoopLvl1Word>;
+constexpr int CoopLvl1N = CoopLvl1Target::n;
+constexpr int CoopLvl1Threads = CoopLvl1N / 2;
+constexpr int CoopLvl1Rows = BootstrappingTRGSWRows<CoopLvl1Target>;
+constexpr size_t CoopLvl1KeyWords = CoopLvl1Rows * (CoopLvl1Target::k + 1) * CoopLvl1N;
+
+template <int Groups>
+__host__ __device__ constexpr size_t CoopLvl1ScratchBytes()
+{
+    constexpr size_t state_bytes = (CoopLvl1Target::k + 1) * CoopLvl1N * sizeof(uint32_t);
+    constexpr size_t partial_bytes = Groups * (CoopLvl1Target::k + 1) * CoopLvl1N * sizeof(uint32_t);
+    constexpr size_t power_bytes = CoopLvl1BR::domainP::n * sizeof(CoopLvl1BR::domainP::T);
+    return ((state_bytes + partial_bytes + power_bytes) + 15) & ~size_t{15};
+}
+
+__device__ __forceinline__ uint2 CoopLoadU32x2CG(const uint32_t* ptr)
+{
+    uint2 v;
+    asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void CoopStoreU32x2CG(uint32_t* ptr, uint2 v)
+{
+    asm volatile("st.global.cg.v2.u32 [%0], {%1, %2};" :: "l"(ptr), "r"(v.x), "r"(v.y));
+}
+
+template <bool Public, int Groups>
+__global__ __launch_bounds__(CoopLvl1Threads, 2)
+void CooperativeNandBatchLvl1Kernel(
+    CoopLvl1IO<Public>* out, size_t out_stride,
+    const CoopLvl1IO<Public>* in0, size_t in0_stride,
+    const CoopLvl1IO<Public>* in1, size_t in1_stride,
+    const uint32_t* bk, const CoopLvl1KS::targetP::T* ksk,
+    CuNTTHandler<CoopLvl1N, 32> ntt, unsigned char* scratch_bytes)
+{
+    static_assert(Groups == 2 || Groups == 4);
+    static_assert(CoopLvl1Target::k == 1 && CoopLvl1Rows == 8);
+    constexpr int PairsPerGroup = (CoopLvl1Rows / 2) / Groups;
+    auto grid = cg::this_grid();
+    const int tid = threadIdx.x;
+    const int group = blockIdx.x % Groups;
+    const int sample = blockIdx.x / Groups;
+    out += sample * out_stride;
+    in0 += sample * in0_stride;
+    in1 += sample * in1_stride;
+    scratch_bytes += static_cast<size_t>(sample) * CoopLvl1ScratchBytes<Groups>();
+
+    extern __shared__ __align__(16) unsigned char dynamic_shared[];
+    uint32_t* const work0 = reinterpret_cast<uint32_t*>(dynamic_shared);
+    uint32_t* const work1 = work0 + CoopLvl1N;
+    __shared__ CoopLvl1BR::domainP::T lwe[CoopLvl1BR::domainP::n + 1];
+
+    uint32_t* const state = reinterpret_cast<uint32_t*>(scratch_bytes);
+    uint32_t* const partial = state + (CoopLvl1Target::k + 1) * CoopLvl1N;
+    auto* const powers = reinterpret_cast<CoopLvl1BR::domainP::T*>(
+        partial + Groups * (CoopLvl1Target::k + 1) * CoopLvl1N);
+
+    if (group == 0) {
+        if constexpr (Public) {
+            for (int i = tid; i <= CoopLvl1BR::domainP::n; i += CoopLvl1Threads)
+                lwe[i] = (i == CoopLvl1BR::domainP::n ? CoopLvl1BR::domainP::μ : 0) -
+                         in0[i] - in1[i];
+        } else {
+            IdentityKeySwitchPreAddPrepared<CoopLvl1KS, -1, -1, CoopLvl1KS::domainP::μ>(
+                lwe, in0, in1, ksk, work0);
+        }
+        __syncthreads();
+        const auto correction = BlockBinaryModSwitchCorrection<CoopLvl1BR>(lwe);
+        constexpr CoopLvl1BR::domainP::T roundoffset = CoopLvl1BR::domainP::T{1} <<
+            (std::numeric_limits<CoopLvl1BR::domainP::T>::digits - 2 - CoopLvl1Target::nbit);
+        const CoopLvl1BR::domainP::T corrected =
+            lwe[CoopLvl1BR::domainP::n] - correction / 2 + roundoffset;
+        const uint32_t bar = 2 * CoopLvl1N - modSwitchFromTorus<CoopLvl1BR>(corrected);
+        RotatedTestVector<CoopLvl1Target>(state, bar, CoopLvl1Target::μ);
+        for (int i = tid; i < CoopLvl1BR::domainP::n; i += CoopLvl1Threads)
+            powers[i] = modSwitchFromTorus<CoopLvl1BR>(lwe[i] + roundoffset);
+    }
+    grid.sync();
+
+    constexpr uint32_t p = small_ntt31::P;
+    constexpr uint32_t offset = offsetgen<CoopLvl1Target>() +
+        (uint32_t{1} << (32 - CoopLvl1Target::l * CoopLvl1Target::Bgbit - 1));
+#if defined(CUFHE_WORD32_REDUCTION)
+    constexpr bool canonical_transform = false;
+#else
+    constexpr bool canonical_transform = true;
+#endif
+    for (uint32_t block = 0;
+         block < CoopLvl1BR::domainP::n / CoopLvl1BR::domainP::ell; ++block) {
+        const uint32_t a0 = CoopLoadU16CG(powers + 2 * block);
+        const uint32_t a1 = CoopLoadU16CG(powers + 2 * block + 1);
+        const bool odd0 = (a0 & 1) != 0;
+        const bool odd1 = (a1 & 1) != 0;
+        const uint32_t x0_u = __ldg(block_xai_fft + a0 * CoopLvl1N + 2 * tid);
+        const uint32_t x1_u = __ldg(block_xai_fft + a1 * CoopLvl1N + 2 * tid);
+        uint32_t acc0_u = 0, acc0_v = 0, acc1_u = 0, acc1_v = 0;
+#pragma unroll 1
+        for (int s = 0; s < PairsPerGroup; ++s) {
+            if (s > 0) __syncthreads();
+            const uint32_t pair = static_cast<uint32_t>(group * PairsPerGroup + s);
+            uint32_t u0, v0, u1, v1;
+            SmallForwardNTTPairFusedDecompToRegs31<CoopLvl1Target, canonical_transform, true>(
+                work0, work1, state, pair, offset, ntt.forward_root_, tid,
+                u0, v0, u1, v1);
+            const uint32_t x0_v = odd0 ? (p - 2u - x0_u) : x0_u;
+            const uint32_t x1_v = odd1 ? (p - 2u - x1_u) : x1_u;
+            const uint32_t a0_u = small_mod31_mult(u0, x0_u);
+            const uint32_t a1_u = small_mod31_mult(u0, x1_u);
+            const uint32_t a2_u = small_mod31_mult(u1, x0_u);
+            const uint32_t a3_u = small_mod31_mult(u1, x1_u);
+            const uint32_t a0_v = small_mod31_mult(v0, x0_v);
+            const uint32_t a1_v = small_mod31_mult(v0, x1_v);
+            const uint32_t a2_v = small_mod31_mult(v1, x0_v);
+            const uint32_t a3_v = small_mod31_mult(v1, x1_v);
+            const size_t base = block * 2 * CoopLvl1KeyWords +
+                (4 * pair) * CoopLvl1N + 2 * tid;
+            const uint2 k0_0 = __ldg(reinterpret_cast<const uint2*>(bk + base));
+            const uint2 k1_0 = __ldg(reinterpret_cast<const uint2*>(bk + base + CoopLvl1KeyWords));
+            const uint2 k2_0 = __ldg(reinterpret_cast<const uint2*>(bk + base + 2 * CoopLvl1N));
+            const uint2 k3_0 = __ldg(reinterpret_cast<const uint2*>(bk + base + CoopLvl1KeyWords + 2 * CoopLvl1N));
+            acc0_u = small_mod31_madd4(a0_u, k0_0.x, a1_u, k1_0.x, a2_u, k2_0.x, a3_u, k3_0.x, acc0_u);
+            acc0_v = small_mod31_madd4(a0_v, k0_0.y, a1_v, k1_0.y, a2_v, k2_0.y, a3_v, k3_0.y, acc0_v);
+            const uint2 k0_1 = __ldg(reinterpret_cast<const uint2*>(bk + base + CoopLvl1N));
+            const uint2 k1_1 = __ldg(reinterpret_cast<const uint2*>(bk + base + CoopLvl1N + CoopLvl1KeyWords));
+            const uint2 k2_1 = __ldg(reinterpret_cast<const uint2*>(bk + base + 3 * CoopLvl1N));
+            const uint2 k3_1 = __ldg(reinterpret_cast<const uint2*>(bk + base + 3 * CoopLvl1N + CoopLvl1KeyWords));
+            acc1_u = small_mod31_madd4(a0_u, k0_1.x, a1_u, k1_1.x, a2_u, k2_1.x, a3_u, k3_1.x, acc1_u);
+            acc1_v = small_mod31_madd4(a0_v, k0_1.y, a1_v, k1_1.y, a2_v, k2_1.y, a3_v, k3_1.y, acc1_v);
+        }
+        if (group != 0)
+            CoopStoreU32x2CG(partial + (group * 2 + 0) * CoopLvl1N + 2 * tid,
+                             make_uint2(acc0_u, acc0_v));
+        if (group != 1)
+            CoopStoreU32x2CG(partial + (group * 2 + 1) * CoopLvl1N + 2 * tid,
+                             make_uint2(acc1_u, acc1_v));
+        grid.sync();
+        if (group < 2) {
+            uint32_t sum_u = (group == 0) ? acc0_u : acc1_u;
+            uint32_t sum_v = (group == 0) ? acc0_v : acc1_v;
+#pragma unroll
+            for (int src = 0; src < Groups; ++src) {
+                if (src != group) {
+                    const uint2 pv = CoopLoadU32x2CG(
+                        partial + (src * 2 + group) * CoopLvl1N + 2 * tid);
+                    sum_u = small_mod31_add(sum_u, pv.x);
+                    sum_v = small_mod31_add(sum_v, pv.y);
+                }
+            }
+            SmallInverseNTT31FromRegs<CoopLvl1Target::nbit, true, true>(
+                work0, sum_u, sum_v, ntt.inverse_root_, ntt.n_inverse_, tid,
+                state + group * CoopLvl1N);
+        }
+        grid.sync();
+    }
+
+    if (group == 0) {
+        uint32_t* const trlwe_sh = work0 + 2 * CoopLvl1N;
+        for (int i = tid; i < (CoopLvl1Target::k + 1) * CoopLvl1N; i += CoopLvl1Threads)
+            trlwe_sh[i] = SmallNTTLoadU32CG(state + i);
+        __syncthreads();
+        if constexpr (Public) {
+            KeySwitchPrepared32<CoopLvl1KS, CoopLvl1Threads, true>(
+                out, trlwe_sh, ksk, work0);
+        } else {
+            __SampleExtractIndex__<CoopLvl1Target, 0>(out, trlwe_sh);
+        }
+    }
+}
+
+template <bool Public>
+bool TryCooperativeLvl1NandBatch(
+    CoopLvl1IO<Public>* out, size_t out_stride,
+    const CoopLvl1IO<Public>* in0, size_t in0_stride,
+    const CoopLvl1IO<Public>* in1, size_t in1_stride,
+    uint32_t count, cudaStream_t stream, int gpu)
+{
+    const auto& dev_info = GetCachedDeviceInfo(gpu);
+    const cudaDeviceProp& prop = dev_info.prop;
+    if (!CooperativeDeviceSupported(prop)) return false;
+    const uint32_t max_count = uint32_t(prop.multiProcessorCount / 2);
+    if (count > max_count) return false;
+    if (!dev_info.mem_pools_supported ||
+        gpu >= static_cast<int>(cooperative_scratch_pools.size()) ||
+        !cooperative_scratch_pools[gpu])
+        return false;
+
+    const bool use_four = count <= uint32_t(prop.multiProcessorCount / 4);
+    const int groups = use_four ? 4 : 2;
+    const size_t scratch_per_sample =
+        use_four ? CoopLvl1ScratchBytes<4>() : CoopLvl1ScratchBytes<2>();
+    const void* kernel = use_four
+        ? reinterpret_cast<const void*>(&CooperativeNandBatchLvl1Kernel<Public, 4>)
+        : reinterpret_cast<const void*>(&CooperativeNandBatchLvl1Kernel<Public, 2>);
+    constexpr size_t shared_bytes = 16384;
+    ConfigureGateSharedMemory(kernel, shared_bytes, gpu);
+    const int active =
+        GetCachedMaxActiveBlocks(kernel, CoopLvl1Threads, shared_bytes, gpu);
+    if (active == 0 || count > uint32_t(active * prop.multiProcessorCount / groups))
+        return false;
+
+    unsigned char* workspace = nullptr;
+    CuSafeCall(cudaMallocFromPoolAsync(&workspace,
+        size_t(count) * scratch_per_sample,
+        cooperative_scratch_pools[gpu], stream));
+    const uint32_t* bk = bk_ntts[gpu];
+    const CoopLvl1KS::targetP::T* ksk = ksk_devs[gpu];
+    auto ntt = *ntt_handlers[gpu];
+    void* args[] = {&out, &out_stride, &in0, &in0_stride, &in1, &in1_stride,
+                    &bk, &ksk, &ntt, &workspace};
+    const auto launch = cudaLaunchCooperativeKernel(
+        kernel, dim3(groups * count), dim3(CoopLvl1Threads), args,
+        shared_bytes, stream);
+    const auto release = cudaFreeAsync(workspace, stream);
+    CuSafeCall(launch);
+    CuSafeCall(release);
+    return true;
+}
+#endif
 #if defined(USE_CUDA_COOPERATIVE_SCALAR) || defined(USE_HIP_COOPERATIVE_SCALAR)
 bool TryCooperativeScalarNand(TFHEpp::lvl0param::T* out,
     const TFHEpp::lvl0param::T* in0, const TFHEpp::lvl0param::T* in1,
@@ -3821,6 +4713,652 @@ bool TryCooperativeScalarNand(TFHEpp::lvl2param::T* out,
 }  // namespace
 #endif
 
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+namespace {
+namespace cg = cooperative_groups;
+
+__device__ __forceinline__ double2 LoadGlobalCoherentD2(const double2* ptr)
+{
+    double x, y;
+    asm volatile("ld.global.cg.v2.f64 {%0, %1}, [%2];"
+                 : "=d"(x), "=d"(y)
+                 : "l"(ptr));
+    return {x, y};
+}
+
+__device__ __forceinline__ void StoreGlobalCoherentD2(double2* ptr, double2 v)
+{
+    asm volatile("st.global.cg.v2.f64 [%0], {%1, %2};"
+                 :: "l"(ptr), "d"(v.x), "d"(v.y));
+}
+
+__device__ __forceinline__ uint64_t LoadGlobalCoherentU64(const uint64_t* ptr)
+{
+    uint64_t v;
+    asm volatile("ld.global.cg.u64 %0, [%1];" : "=l"(v) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void StoreGlobalCoherentU64(uint64_t* ptr, uint64_t v)
+{
+    asm volatile("st.global.cg.u64 [%0], %1;" :: "l"(ptr), "l"(v));
+}
+
+__device__ __forceinline__ uint32_t LoadGlobalCoherentU32(const uint32_t* ptr)
+{
+    uint32_t v;
+    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void StoreGlobalCoherentU32(uint32_t* ptr, uint32_t v)
+{
+    asm volatile("st.global.cg.u32 [%0], %1;" :: "l"(ptr), "r"(v));
+}
+
+__device__ __forceinline__ uint16_t LoadGlobalCoherentU16(const uint16_t* ptr)
+{
+    uint16_t v;
+    asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    return v;
+}
+
+template <class T>
+__device__ __forceinline__ T LoadGlobalCoherentT(const T* ptr)
+{
+    if constexpr (sizeof(T) == 8) return LoadGlobalCoherentU64(ptr);
+    else if constexpr (sizeof(T) == 4) return LoadGlobalCoherentU32(ptr);
+    else return LoadGlobalCoherentU16(ptr);
+}
+
+template <class T>
+__device__ __forceinline__ void StoreGlobalCoherentT(T* ptr, T v)
+{
+    if constexpr (sizeof(T) == 8) StoreGlobalCoherentU64(ptr, v);
+    else StoreGlobalCoherentU32(ptr, v);
+}
+
+constexpr int CoopFFTThreads = 256;
+
+template <class brP, int Groups>
+__host__ __device__ constexpr size_t CoopFFTScratchBytes()
+{
+    using targetP = typename brP::targetP;
+    constexpr size_t state_bytes =
+        (targetP::k + 1) * targetP::n * sizeof(typename targetP::T);
+    constexpr size_t partial_bytes =
+        size_t(Groups) * (targetP::k + 1) * (targetP::n / 2) * sizeof(double2);
+    constexpr size_t powers_bytes =
+        brP::domainP::n * sizeof(typename brP::domainP::T);
+    return (state_bytes + partial_bytes + powers_bytes + 15) & ~size_t{15};
+}
+
+// Generic cooperative GPU-FFT NAND batch kernel for N=1024 block-binary.
+// Supports both lvl02 (Groups=9 or 3, k=2, l=3, ROWS=9) and
+// lvl01 (Groups=8 or 4, k=1, l=4, ROWS=8).
+template <class brP, class iksP, bool Public, int Groups>
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void CooperativeFFTNandBatchKernel(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* out,
+    size_t out_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in0,
+    size_t in0_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in1,
+    size_t in1_stride,
+    const double2* bk, const typename iksP::targetP::T* ksk,
+    CuNTTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8> ntt,
+    unsigned char* scratch_base)
+{
+    using targetP = typename brP::targetP;
+    using T = typename targetP::T;
+    using DomT = typename brP::domainP::T;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;      // 512
+    constexpr uint32_t QUARTER_N = N >> 2;   // 256
+    constexpr uint32_t ROWS = BootstrappingTRGSWRows<targetP>;
+    constexpr uint32_t ROWS_PER_GROUP = ROWS / Groups;
+    constexpr size_t TRGSW_SIZE = size_t(ROWS) * (targetP::k + 1) * HALF_N;
+    static_assert(N == 1024 && brP::domainP::ell == 2 && ROWS % Groups == 0);
+    static_assert(targetP::l == targetP::lₐ && targetP::Bgbit == targetP::Bgₐbit);
+
+    auto grid = cg::this_grid();
+    const int tid = threadIdx.x;
+    const int group = blockIdx.x % Groups;
+    const int sample = blockIdx.x / Groups;
+
+    out += sample * out_stride;
+    in0 += sample * in0_stride;
+    in1 += sample * in1_stride;
+    unsigned char* sample_scratch =
+        scratch_base + size_t(sample) * CoopFFTScratchBytes<brP, Groups>();
+
+    auto* state = reinterpret_cast<T*>(sample_scratch);
+    auto* partial = reinterpret_cast<double2*>(
+        sample_scratch + (targetP::k + 1) * N * sizeof(T));
+    auto* powers = reinterpret_cast<DomT*>(
+        reinterpret_cast<unsigned char*>(partial) +
+        size_t(Groups) * (targetP::k + 1) * HALF_N * sizeof(double2));
+    volatile DomT* power_read = powers;
+
+    extern __shared__ __align__(16) unsigned char dynamic_shared[];
+    auto* sh_fft = reinterpret_cast<double2*>(dynamic_shared);
+    __shared__ DomT lwe[brP::domainP::n + 1];
+
+    if (group == 0) {
+        if constexpr (Public) {
+            for (int i = tid; i <= brP::domainP::n; i += CoopFFTThreads)
+                lwe[i] = (i == brP::domainP::n ? brP::domainP::μ : 0) -
+                         in0[i] - in1[i];
+        }
+        else {
+            if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param>) {
+                IdentityKeySwitchPreAddPrepared16<iksP, -1, -1, iksP::domainP::μ>(
+                    lwe, in0, in1, ksk, reinterpret_cast<uint16_t*>(dynamic_shared));
+            }
+            else {
+                IdentityKeySwitchPreAddPrepared<iksP, -1, -1, iksP::domainP::μ>(
+                    lwe, in0, in1, ksk, reinterpret_cast<uint32_t*>(dynamic_shared));
+            }
+        }
+        __syncthreads();
+        const auto correction = BlockBinaryModSwitchCorrection<brP>(lwe);
+        constexpr DomT roundoffset =
+            DomT{1} << (std::numeric_limits<DomT>::digits - 2 - targetP::nbit);
+        const DomT corrected =
+            lwe[brP::domainP::n] - correction / 2 + roundoffset;
+        const uint32_t bar = 2 * N - modSwitchFromTorus<brP>(corrected);
+        for (uint32_t i = tid; i < N; i += CoopFFTThreads) {
+#pragma unroll
+            for (int comp = 0; comp < targetP::k; ++comp)
+                StoreGlobalCoherentT(state + comp * N + i, T{0});
+            const T bval = (bar == 2 * N)
+                               ? targetP::μ
+                               : (((i < (bar & (N - 1))) ^ (bar >> targetP::nbit))
+                                      ? static_cast<T>(-targetP::μ)
+                                      : targetP::μ);
+            StoreGlobalCoherentT(state + targetP::k * N + i, bval);
+        }
+        for (int i = tid; i < brP::domainP::n; i += CoopFFTThreads)
+            powers[i] = modSwitchFromTorus<brP>(lwe[i] + roundoffset);
+    }
+    grid.sync();
+
+    constexpr T total_offset =
+        offsetgen<targetP>() +
+        (T{1} << (std::numeric_limits<T>::digits - targetP::l * targetP::Bgbit - 1));
+    constexpr uint32_t mask = targetP::Bg - 1;
+    constexpr int32_t halfbase = targetP::Bg >> 1;
+    constexpr double denorm =
+        sizeof(T) == 4 ? 4294967296.0 : 18446744073709551616.0;
+    const double2* const xai_fft =
+        sizeof(T) == 4 ? block_xai_fft : block_xai_fft_lvl02;
+
+    const double2 twist_lo = __ldg(&ntt.twist_[tid]);
+    const double2 twist_hi = __ldg(&ntt.twist_[tid + QUARTER_N]);
+    const double2 untwist_lo = __ldg(&ntt.untwist_[tid]);
+    const double2 untwist_hi = __ldg(&ntt.untwist_[tid + QUARTER_N]);
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0 = power_read[2 * block];
+        const uint32_t a1 = power_read[2 * block + 1];
+        const double2 x0_u = __ldg(&xai_fft[a0 * HALF_N + tid]);
+        const double2 x1_u = __ldg(&xai_fft[a1 * HALF_N + tid]);
+        const double2 x0_v = (a0 & 1U) ? double2{-x0_u.x - 2.0, -x0_u.y} : x0_u;
+        const double2 x1_v = (a1 & 1U) ? double2{-x1_u.x - 2.0, -x1_u.y} : x1_u;
+        const size_t block_bk_base = static_cast<size_t>(block * 2) * TRGSW_SIZE;
+
+        double2 local_u[targetP::k + 1];
+        double2 local_v[targetP::k + 1];
+#pragma unroll
+        for (int outp = 0; outp <= targetP::k; ++outp) {
+            local_u[outp] = {0.0, 0.0};
+            local_v[outp] = {0.0, 0.0};
+        }
+
+        // All rows in a group belong to the same TRLWE component for Groups in {9,3,8,4}.
+        const uint32_t first_row = group * ROWS_PER_GROUP;
+        const uint32_t component = first_row / targetP::l;
+        const T c0 = LoadGlobalCoherentT(state + component * N + tid) + total_offset;
+        const T c1 = LoadGlobalCoherentT(state + component * N + tid + HALF_N) + total_offset;
+        const T c2 = LoadGlobalCoherentT(state + component * N + tid + QUARTER_N) + total_offset;
+        const T c3 = LoadGlobalCoherentT(state + component * N + tid + QUARTER_N + HALF_N) + total_offset;
+
+#pragma unroll 1
+        for (uint32_t r = 0; r < ROWS_PER_GROUP; ++r) {
+            const uint32_t row = first_row + r;
+            const uint32_t digit = row % targetP::l;
+            const uint32_t shift =
+                std::numeric_limits<T>::digits - (digit + 1) * targetP::Bgbit;
+            const int32_t d0 = static_cast<int32_t>((c0 >> shift) & mask) - halfbase;
+            const int32_t d1 = static_cast<int32_t>((c1 >> shift) & mask) - halfbase;
+            const int32_t d2 = static_cast<int32_t>((c2 >> shift) & mask) - halfbase;
+            const int32_t d3 = static_cast<int32_t>((c3 >> shift) & mask) - halfbase;
+
+            const double2 tw0 = double2{double(d0), double(d1)} * twist_lo;
+            const double2 tw1 = double2{double(d2), double(d3)} * twist_hi;
+            sh_fft[tid] = tw0 + tw1;
+            sh_fft[tid + QUARTER_N] = tw0 - tw1;
+            __syncthreads();
+
+            double2 reg_u, reg_v;
+            GPUFFTForward512ToRegs(sh_fft, ntt.forward_root_, tid, reg_u, reg_v);
+
+            const double2 u0 = reg_u * x0_u;
+            const double2 u1 = reg_u * x1_u;
+            const size_t row_base0 =
+                block_bk_base + (row * (targetP::k + 1)) * HALF_N + tid;
+            const size_t row_base1 = row_base0 + TRGSW_SIZE;
+
+            double2 bk0_u[targetP::k + 1], bk1_u[targetP::k + 1];
+#pragma unroll
+            for (int outp = 0; outp <= targetP::k; ++outp) {
+                bk0_u[outp] = __ldg(bk + row_base0 + outp * HALF_N);
+                bk1_u[outp] = __ldg(bk + row_base1 + outp * HALF_N);
+            }
+            const double2 v0 = reg_v * x0_v;
+            const double2 v1 = reg_v * x1_v;
+            double2 bk0_v[targetP::k + 1], bk1_v[targetP::k + 1];
+#pragma unroll
+            for (int outp = 0; outp <= targetP::k; ++outp) {
+                bk0_v[outp] = __ldg(bk + row_base0 + outp * HALF_N + QUARTER_N);
+                bk1_v[outp] = __ldg(bk + row_base1 + outp * HALF_N + QUARTER_N);
+            }
+#pragma unroll
+            for (int outp = 0; outp <= targetP::k; ++outp) {
+                complex_madd(local_u[outp], u0, bk0_u[outp]);
+                complex_madd(local_u[outp], u1, bk1_u[outp]);
+                complex_madd(local_v[outp], v0, bk0_v[outp]);
+                complex_madd(local_v[outp], v1, bk1_v[outp]);
+            }
+            if constexpr (ROWS_PER_GROUP > 1) {
+                if (r + 1 < ROWS_PER_GROUP) __syncthreads();
+            }
+        }
+
+#pragma unroll
+        for (int outp = 0; outp <= targetP::k; ++outp) {
+            // For Groups == k+1, each group keeps its own diagonal partial in registers.
+            if constexpr (Groups == targetP::k + 1) {
+                if (outp == group) continue;
+            }
+            const size_t p_idx = (group * (targetP::k + 1) + outp) * HALF_N + tid;
+            StoreGlobalCoherentD2(partial + p_idx, local_u[outp]);
+            StoreGlobalCoherentD2(partial + p_idx + QUARTER_N, local_v[outp]);
+        }
+        grid.sync();
+
+        if (group <= targetP::k) {
+            double2 sum_u = {0.0, 0.0};
+            double2 sum_v = {0.0, 0.0};
+#pragma unroll
+            for (int src = 0; src < Groups; ++src) {
+                if constexpr (Groups == targetP::k + 1) {
+                    if (src == group) {
+                        sum_u += local_u[group];
+                        sum_v += local_v[group];
+                        continue;
+                    }
+                }
+                const size_t p_idx = (src * (targetP::k + 1) + group) * HALF_N + tid;
+                sum_u += LoadGlobalCoherentD2(partial + p_idx);
+                sum_v += LoadGlobalCoherentD2(partial + p_idx + QUARTER_N);
+            }
+
+            double2 out_lo, out_hi;
+            GPUFFTInverse512FromRegs(sh_fft, ntt.inverse_root_, tid,
+                                     sum_u, sum_v, out_lo, out_hi);
+            const double2 val_lo = out_lo * untwist_lo;
+            const double2 val_hi = out_hi * untwist_hi;
+
+            T s0 = LoadGlobalCoherentT(state + group * N + tid);
+            T s1 = LoadGlobalCoherentT(state + group * N + tid + HALF_N);
+            T s2 = LoadGlobalCoherentT(state + group * N + tid + QUARTER_N);
+            T s3 = LoadGlobalCoherentT(state + group * N + tid + QUARTER_N + HALF_N);
+            if constexpr (sizeof(T) == 4) {
+                s0 += static_cast<T>(static_cast<int32_t>(llrint(val_lo.x * denorm)));
+                s1 += static_cast<T>(static_cast<int32_t>(llrint(val_lo.y * denorm)));
+                s2 += static_cast<T>(static_cast<int32_t>(llrint(val_hi.x * denorm)));
+                s3 += static_cast<T>(static_cast<int32_t>(llrint(val_hi.y * denorm)));
+            }
+            else {
+                s0 += static_cast<T>(double_to_torus64(val_lo.x * denorm));
+                s1 += static_cast<T>(double_to_torus64(val_lo.y * denorm));
+                s2 += static_cast<T>(double_to_torus64(val_hi.x * denorm));
+                s3 += static_cast<T>(double_to_torus64(val_hi.y * denorm));
+            }
+            StoreGlobalCoherentT(state + group * N + tid, s0);
+            StoreGlobalCoherentT(state + group * N + tid + HALF_N, s1);
+            StoreGlobalCoherentT(state + group * N + tid + QUARTER_N, s2);
+            StoreGlobalCoherentT(state + group * N + tid + QUARTER_N + HALF_N, s3);
+        }
+        grid.sync();
+    }
+
+    if (group == 0) {
+        auto* work_t = reinterpret_cast<T*>(dynamic_shared);
+        for (uint32_t i = tid; i < (targetP::k + 1) * N; i += CoopFFTThreads)
+            work_t[i] = LoadGlobalCoherentT(state + i);
+        __syncthreads();
+        if constexpr (Public) {
+            if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param>) {
+                KeySwitchPrepared16<iksP, CoopFFTThreads, true>(
+                    out, work_t, ksk, reinterpret_cast<uint16_t*>(dynamic_shared));
+            }
+            else {
+                KeySwitchPrepared32<iksP, CoopFFTThreads, true>(
+                    out, work_t, ksk, reinterpret_cast<uint32_t*>(dynamic_shared));
+            }
+        }
+        else {
+            __SampleExtractIndex__<targetP, 0>(out, work_t);
+        }
+    }
+}
+
+bool CooperativeFFTDeviceSupported(const cudaDeviceProp& prop)
+{
+    return prop.cooperativeLaunch &&
+           ((prop.major == 8 && (prop.minor == 0 || prop.minor == 9)) ||
+            prop.major >= 9);
+}
+
+template <class brP, class iksP, bool Public>
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void NandBootstrapBatch2xFFTKernel(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* out_base,
+    size_t out_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in0_base,
+    size_t in0_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in1_base,
+    size_t in1_stride,
+    uint32_t count,
+    const double2* bk,
+    const typename iksP::targetP::T* ksk,
+    CuGPUFFTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8> ntt)
+{
+    using targetP = typename brP::targetP;
+    using T = typename targetP::T;
+    using DomainT = typename brP::domainP::T;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr size_t trlwe_elems = (targetP::k + 1) * N;
+    constexpr size_t fft_bytes = HALF_N * sizeof(double2);
+    constexpr size_t trlwe_bytes = trlwe_elems * sizeof(T);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t idx0 = blockIdx.x * 2;
+    const uint32_t idx1 = idx0 + 1;
+    const bool has_second = idx1 < count;
+
+    extern __shared__ __align__(16) unsigned char dyn_sh[];
+    double2* const sh_fft = reinterpret_cast<double2*>(dyn_sh);
+    T* const trlwe0 = reinterpret_cast<T*>(dyn_sh + fft_bytes);
+    T* const trlwe1 = reinterpret_cast<T*>(dyn_sh + fft_bytes + trlwe_bytes);
+    __shared__ DomainT lwe0[brP::domainP::n + 1];
+    __shared__ DomainT lwe1[brP::domainP::n + 1];
+
+    const auto* in0_0 = in0_base + size_t(idx0) * in0_stride;
+    const auto* in1_0 = in1_base + size_t(idx0) * in1_stride;
+    if constexpr (Public) {
+        for (uint32_t i = tid; i <= brP::domainP::n; i += CoopFFTThreads)
+            lwe0[i] = (i == brP::domainP::n ? brP::domainP::μ : 0) - in0_0[i] - in1_0[i];
+        if (has_second) {
+            const auto* in0_1 = in0_base + size_t(idx1) * in0_stride;
+            const auto* in1_1 = in1_base + size_t(idx1) * in1_stride;
+            for (uint32_t i = tid; i <= brP::domainP::n; i += CoopFFTThreads)
+                lwe1[i] = (i == brP::domainP::n ? brP::domainP::μ : 0) - in0_1[i] - in1_1[i];
+        }
+    } else {
+        if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param>) {
+            IdentityKeySwitchPreAddPrepared16<iksP, -1, -1, iksP::domainP::μ>(
+                lwe0, in0_0, in1_0, ksk, reinterpret_cast<uint16_t*>(dyn_sh));
+            if (has_second) {
+                __syncthreads();
+                const auto* in0_1 = in0_base + size_t(idx1) * in0_stride;
+                const auto* in1_1 = in1_base + size_t(idx1) * in1_stride;
+                IdentityKeySwitchPreAddPrepared16<iksP, -1, -1, iksP::domainP::μ>(
+                    lwe1, in0_1, in1_1, ksk, reinterpret_cast<uint16_t*>(dyn_sh));
+            }
+        } else {
+            IdentityKeySwitchPreAdd<iksP, -1, -1, iksP::domainP::μ>(
+                lwe0, in0_0, in1_0, ksk);
+            if (has_second) {
+                __syncthreads();
+                const auto* in0_1 = in0_base + size_t(idx1) * in0_stride;
+                const auto* in1_1 = in1_base + size_t(idx1) * in1_stride;
+                IdentityKeySwitchPreAdd<iksP, -1, -1, iksP::domainP::μ>(
+                    lwe1, in0_1, in1_1, ksk);
+            }
+        }
+    }
+    __syncthreads();
+
+    constexpr DomainT ms_roundoffset = DomainT{1} <<
+        (std::numeric_limits<DomainT>::digits - 2 - targetP::nbit);
+    {
+        const auto corr0 = BlockBinaryModSwitchCorrection<brP>(lwe0);
+        const uint32_t bar0 = 2 * N - modSwitchFromTorus<brP>(
+            lwe0[brP::domainP::n] - corr0 / 2 + ms_roundoffset);
+        RotatedTestVector<targetP>(trlwe0, bar0, targetP::μ);
+        if (has_second) {
+            const auto corr1 = BlockBinaryModSwitchCorrection<brP>(lwe1);
+            const uint32_t bar1 = 2 * N - modSwitchFromTorus<brP>(
+                lwe1[brP::domainP::n] - corr1 / 2 + ms_roundoffset);
+            RotatedTestVector<targetP>(trlwe1, bar1, targetP::μ);
+        }
+    }
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    if (has_second) {
+        for (uint32_t block = 0; block < blocks; ++block) {
+            const uint32_t a0_g0 = modSwitchFromTorus<brP>(lwe0[2 * block] + ms_roundoffset);
+            const uint32_t a1_g0 = modSwitchFromTorus<brP>(lwe0[2 * block + 1] + ms_roundoffset);
+            const uint32_t a0_g1 = modSwitchFromTorus<brP>(lwe1[2 * block] + ms_roundoffset);
+            const uint32_t a1_g1 = modSwitchFromTorus<brP>(lwe1[2 * block + 1] + ms_roundoffset);
+            AccumulateBlockBinary256FFT2x<brP>(
+                trlwe0, trlwe1, sh_fft, block,
+                a0_g0, a1_g0, a0_g1, a1_g1, bk, ntt);
+        }
+    } else {
+        for (uint32_t block = 0; block < blocks; ++block) {
+            const uint32_t a0_g0 = modSwitchFromTorus<brP>(lwe0[2 * block] + ms_roundoffset);
+            const uint32_t a1_g0 = modSwitchFromTorus<brP>(lwe0[2 * block + 1] + ms_roundoffset);
+            AccumulateBlockBinary256FFT<brP>(
+                trlwe0, sh_fft, block, a0_g0, a1_g0, bk, ntt);
+        }
+    }
+
+    auto* out0 = out_base + size_t(idx0) * out_stride;
+    if constexpr (Public) {
+        if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param>) {
+            KeySwitchPrepared16<iksP, CoopFFTThreads, true>(
+                out0, trlwe0, ksk, reinterpret_cast<uint16_t*>(dyn_sh));
+            if (has_second) {
+                __syncthreads();
+                KeySwitchPrepared16<iksP, CoopFFTThreads, true>(
+                    out_base + size_t(idx1) * out_stride, trlwe1, ksk,
+                    reinterpret_cast<uint16_t*>(dyn_sh));
+            }
+        } else {
+            KeySwitchPrepared32<iksP, CoopFFTThreads, true>(
+                out0, trlwe0, ksk, reinterpret_cast<uint32_t*>(dyn_sh));
+            if (has_second) {
+                __syncthreads();
+                KeySwitchPrepared32<iksP, CoopFFTThreads, true>(
+                    out_base + size_t(idx1) * out_stride, trlwe1, ksk,
+                    reinterpret_cast<uint32_t*>(dyn_sh));
+            }
+        }
+    } else {
+        __SampleExtractIndex__<targetP, 0>(out0, trlwe0);
+        if (has_second) {
+            __SampleExtractIndex__<targetP, 0>(
+                out_base + size_t(idx1) * out_stride, trlwe1);
+        }
+    }
+}
+
+void InitializeCooperativeScratchPools(int gpu_count)
+{
+    if (static_cast<int>(cooperative_scratch_pools.size()) < gpu_count)
+        cooperative_scratch_pools.resize(gpu_count, nullptr);
+    for (int gpu = 0; gpu < gpu_count; ++gpu) {
+        if (cooperative_scratch_pools[gpu]) continue;
+        CuSafeCall(cudaSetDevice(gpu));
+        cudaDeviceProp prop{};
+        CuSafeCall(cudaGetDeviceProperties(&prop, gpu));
+        if (!CooperativeFFTDeviceSupported(prop)) continue;
+        int supported = 0;
+        CuSafeCall(cudaDeviceGetAttribute(
+            &supported, cudaDevAttrMemoryPoolsSupported, gpu));
+        if (!supported) continue;
+        cudaMemPoolProps properties{};
+        properties.allocType = cudaMemAllocationTypePinned;
+        properties.handleTypes = cudaMemHandleTypeNone;
+        properties.location.type = cudaMemLocationTypeDevice;
+        properties.location.id = gpu;
+        cudaMemPool_t pool = nullptr;
+        CuSafeCall(cudaMemPoolCreate(&pool, &properties));
+        const uint64_t max_scratch = std::max(
+            uint64_t(2 * prop.multiProcessorCount / 9) *
+                CoopFFTScratchBytes<TFHEpp::lvl02param, 9>(),
+            uint64_t(2 * prop.multiProcessorCount / 3) *
+                CoopFFTScratchBytes<TFHEpp::lvl02param, 3>());
+        void* priming = nullptr;
+        CuSafeCall(cudaMallocFromPoolAsync(&priming, max_scratch, pool, nullptr));
+        CuSafeCall(cudaStreamSynchronize(nullptr));
+        uint64_t retained_bytes = 0;
+        CuSafeCall(cudaMemPoolGetAttribute(
+            pool, cudaMemPoolAttrReservedMemCurrent, &retained_bytes));
+        CuSafeCall(cudaMemPoolSetAttribute(
+            pool, cudaMemPoolAttrReleaseThreshold, &retained_bytes));
+        CuSafeCall(cudaFreeAsync(priming, nullptr));
+        CuSafeCall(cudaStreamSynchronize(nullptr));
+        cooperative_scratch_pools[gpu] = pool;
+    }
+}
+
+void DeleteCooperativeScratchPools()
+{
+    for (size_t gpu = 0; gpu < cooperative_scratch_pools.size(); ++gpu) {
+        if (!cooperative_scratch_pools[gpu]) continue;
+        CuSafeCall(cudaSetDevice(gpu));
+        CuSafeCall(cudaMemPoolDestroy(cooperative_scratch_pools[gpu]));
+    }
+    cooperative_scratch_pools.clear();
+}
+
+template <class brP, class iksP, bool Public>
+bool TryCooperativeFFTNandBatch(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* out,
+    size_t out_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in0,
+    size_t in0_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in1,
+    size_t in1_stride,
+    uint32_t count, cudaStream_t stream, int gpu)
+{
+    using targetP = typename brP::targetP;
+    constexpr bool is_lvl02 = std::is_same_v<brP, TFHEpp::lvl02param>;
+    constexpr int HighGroups = is_lvl02 ? 9 : 8;
+    constexpr int LowGroups = is_lvl02 ? 3 : 4;
+    const auto& dev_info = GetCachedDeviceInfo(gpu);
+    const cudaDeviceProp& prop = dev_info.prop;
+    if (!CooperativeFFTDeviceSupported(prop)) return false;
+    const uint32_t max_count = is_lvl02
+        ? uint32_t(2 * prop.multiProcessorCount / LowGroups)
+        : uint32_t(prop.multiProcessorCount / LowGroups);
+    if (count > max_count) return false;
+    if (!dev_info.mem_pools_supported ||
+        gpu >= static_cast<int>(cooperative_scratch_pools.size()) ||
+        !cooperative_scratch_pools[gpu])
+        return false;
+
+    const bool use_high = count <= uint32_t(prop.multiProcessorCount / HighGroups);
+    const int groups = use_high ? HighGroups : LowGroups;
+    const size_t scratch_per_sample = use_high
+        ? CoopFFTScratchBytes<brP, HighGroups>()
+        : CoopFFTScratchBytes<brP, LowGroups>();
+    const void* kernel = use_high
+        ? reinterpret_cast<const void*>(
+              &CooperativeFFTNandBatchKernel<brP, iksP, Public, HighGroups>)
+        : reinterpret_cast<const void*>(
+              &CooperativeFFTNandBatchKernel<brP, iksP, Public, LowGroups>);
+    constexpr size_t shared_bytes = is_lvl02 ? 32768 : 16384;
+    ConfigureGateSharedMemory(kernel, shared_bytes, gpu);
+    const int active =
+        GetCachedMaxActiveBlocks(kernel, CoopFFTThreads, shared_bytes, gpu);
+    if (active == 0 || count > uint32_t(active * prop.multiProcessorCount / groups))
+        return false;
+
+    unsigned char* workspace = nullptr;
+    CuSafeCall(cudaMallocFromPoolAsync(&workspace,
+        size_t(count) * scratch_per_sample,
+        cooperative_scratch_pools[gpu], stream));
+    const double2* bk = is_lvl02 ? bk_ntts_lvl02[gpu] : bk_ntts[gpu];
+    const typename iksP::targetP::T* ksk =
+        is_lvl02 ? ksk_devs_lvl20[gpu] : ksk_devs[gpu];
+    auto ntt = [&]() {
+        if constexpr (is_lvl02) return *ntt_handlers_lvl02[gpu];
+        else return *ntt_handlers[gpu];
+    }();
+    void* args[] = {&out, &out_stride, &in0, &in0_stride, &in1, &in1_stride,
+                    &bk, &ksk, &ntt, &workspace};
+    const auto launch = cudaLaunchCooperativeKernel(
+        kernel, dim3(groups * count), dim3(CoopFFTThreads), args,
+        shared_bytes, stream);
+    const auto release = cudaFreeAsync(workspace, stream);
+    CuSafeCall(launch);
+    CuSafeCall(release);
+    return true;
+}
+
+template <class brP, class iksP, bool Public>
+bool TryPaired2xFFTNandBatch(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* out,
+    size_t out_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in0,
+    size_t in0_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in1,
+    size_t in1_stride,
+    uint32_t count, cudaStream_t stream, int gpu)
+{
+    using targetP = typename brP::targetP;
+    constexpr bool is_lvl02 = std::is_same_v<brP, TFHEpp::lvl02param>;
+    const cudaDeviceProp& prop = GetCachedDeviceInfo(gpu).prop;
+    // Require enough paired CTAs to fill >= 1.5 blocks/SM (e.g., count >= 324
+    // on A100, so 432 gates launches 216 CTAs = 2 full blocks/SM).
+    if (count < uint32_t(3 * prop.multiProcessorCount)) return false;
+    // Guard cross-CTA forward overlap.
+    const bool forward_overlap =
+        (out > in0 && out < in0 + size_t(count) * in0_stride) ||
+        (out > in1 && out < in1 + size_t(count) * in1_stride);
+    if (forward_overlap) return false;
+
+    constexpr size_t shared_bytes =
+        (targetP::n / 2) * sizeof(double2) +
+        2 * (targetP::k + 1) * targetP::n * sizeof(typename targetP::T);
+    ConfigureGateSharedMemory(NandBootstrapBatch2xFFTKernel<brP, iksP, Public>,
+                              shared_bytes, gpu);
+    const double2* bk = is_lvl02 ? bk_ntts_lvl02[gpu] : bk_ntts[gpu];
+    const typename iksP::targetP::T* ksk =
+        is_lvl02 ? ksk_devs_lvl20[gpu] : ksk_devs[gpu];
+    auto ntt = [&]() {
+        if constexpr (is_lvl02) return *ntt_handlers_lvl02[gpu];
+        else return *ntt_handlers[gpu];
+    }();
+    const uint32_t grid_ctas = (count + 1) / 2;
+    NandBootstrapBatch2xFFTKernel<brP, iksP, Public>
+        <<<grid_ctas, CoopFFTThreads, shared_bytes, stream>>>(
+            out, out_stride, in0, in0_stride, in1, in1_stride, count,
+            bk, ksk, ntt);
+    CuCheckError();
+    return true;
+}
+}  // namespace
+#endif
+
 template <class brP, typename brP::targetP::T μ, class iksP>
 void NandBootstrapBatch(
     typename iksP::targetP::T* out, size_t out_stride,
@@ -3845,6 +5383,27 @@ void NandBootstrapBatch(
                   μ == brP::targetP::μ) {
         if (TryCooperativeNandBatch<true>(out, out_stride, in0, in0_stride,
                                         in1, in1_stride, count, st, gpuNum))
+            return;
+    }
+#if !defined(CUFHE_USE_HIP)
+    if constexpr (std::is_same_v<iksP, TFHEpp::lvl10param> &&
+                  std::is_same_v<brP, TFHEpp::lvl01param> &&
+                  USE_PAIRED_NTT<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        if (TryCooperativeLvl1NandBatch<true>(out, out_stride, in0, in0_stride,
+                                             in1, in1_stride, count, st, gpuNum))
+            return;
+    }
+#endif
+#endif
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        if (TryCooperativeFFTNandBatch<brP, iksP, true>(
+                out, out_stride, in0, in0_stride, in1, in1_stride, count, st, gpuNum))
+            return;
+        if (TryPaired2xFFTNandBatch<brP, iksP, true>(
+                out, out_stride, in0, in0_stride, in1, in1_stride, count, st, gpuNum))
             return;
     }
 #endif
@@ -3875,11 +5434,10 @@ void NandBootstrapBatch(
             return xai_ntt_devs;
     }();
 #endif
-    constexpr size_t shared_bytes = MEM4HOMGATE_DYN<typename brP::targetP>;
-    CuSafeCall(cudaFuncSetAttribute(__NandBootstrapBatch__<brP, μ, iksP>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+    constexpr size_t shared_bytes = MEM4HOMGATE_BINARY_DYN<typename brP::targetP>;
+    ConfigureGateSharedMemory(__NandBootstrapBatch__<brP, μ, iksP>, shared_bytes);
     __NandBootstrapBatch__<brP, μ, iksP>
-        <<<count, NUM_THREAD4HOMGATE<typename brP::targetP>, shared_bytes, st>>>(
+        <<<count, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>, shared_bytes, st>>>(
             out, out_stride, in0, in0_stride, in1, in1_stride,
             keys[gpuNum], switching_keys[gpuNum],
 #ifdef USE_KEY_BUNDLE
@@ -3923,6 +5481,27 @@ void NandBootstrapBatch(
                                    in1, in1_stride, count, st, gpuNum))
             return;
     }
+#if !defined(CUFHE_USE_HIP)
+    if constexpr (std::is_same_v<iksP, TFHEpp::lvl10param> &&
+                  std::is_same_v<brP, TFHEpp::lvl01param> &&
+                  USE_PAIRED_NTT<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        if (TryCooperativeLvl1NandBatch<false>(out, out_stride, in0, in0_stride,
+                                              in1, in1_stride, count, st, gpuNum))
+            return;
+    }
+#endif
+#endif
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        if (TryCooperativeFFTNandBatch<brP, iksP, false>(
+                out, out_stride, in0, in0_stride, in1, in1_stride, count, st, gpuNum))
+            return;
+        if (TryPaired2xFFTNandBatch<brP, iksP, false>(
+                out, out_stride, in0, in0_stride, in1, in1_stride, count, st, gpuNum))
+            return;
+    }
 #endif
 
     auto& handlers = []() -> auto& {
@@ -3951,17 +5530,15 @@ void NandBootstrapBatch(
     auto launch = [&](auto stage_tag) {
         constexpr bool staged = decltype(stage_tag)::value;
 #ifdef USE_FFT
-        constexpr size_t shared_bytes = MEM4HOMGATE_DYN<typename brP::targetP>;
+        constexpr size_t shared_bytes = MEM4HOMGATE_BINARY_DYN<typename brP::targetP>;
 #else
         constexpr size_t shared_bytes = MEM4HOMGATE_DYN<typename brP::targetP, staged,
             !staged && USE_RAW_PAIRED_NTT64<brP>>;
 #endif
-        CuSafeCall(cudaFuncSetAttribute(
-            __NandBootstrapBatch__<iksP, brP, μ, staged>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            shared_bytes));
+        ConfigureGateSharedMemory(__NandBootstrapBatch__<iksP, brP, μ, staged>,
+                                  shared_bytes);
         __NandBootstrapBatch__<iksP, brP, μ, staged>
-            <<<count, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<count, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                shared_bytes, st>>>(
                 out, out_stride, in0, in0_stride, in1, in1_stride,
                 keys[gpuNum], switching_keys[gpuNum],
@@ -3993,8 +5570,8 @@ void NandBootstrapBatch(
                     cudaDevAttrComputeCapabilityMajor, gpuNum));
                 CuSafeCall(cudaDeviceGetAttribute(&minor,
                     cudaDevAttrComputeCapabilityMinor, gpuNum));
-                // On SM89 the cached raw pair wins even at full occupancy.
-                prefer_raw_pair = major == 8 && minor == 9;
+                // On SM80+ the direct paired kernel wins without extra staging.
+                prefer_raw_pair = major >= 8;
             }
             if (!prefer_raw_pair) {
                 launch(std::true_type{});
@@ -4050,20 +5627,19 @@ void OrBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__OrBootstrap__<brP, brP::targetP::μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4HOMGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__OrBootstrap__<brP, brP::targetP::μ, iksP>,
+                              MEM4HOMGATE_BINARY_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __OrBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __OrBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
     }
@@ -4109,19 +5685,18 @@ void OrBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__OrBootstrap__<iksP, brP, brP::targetP::μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4RAWBINARYGATE_DYN<brP>);
+    ConfigureGateSharedMemory(__OrBootstrap__<iksP, brP, brP::targetP::μ>,
+                              MEM4RAWBINARYGATE_DYN<brP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __OrBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __OrBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -4169,20 +5744,19 @@ void OrYNBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__OrYNBootstrap__<brP, brP::targetP::μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4HOMGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__OrYNBootstrap__<brP, brP::targetP::μ, iksP>,
+                              MEM4HOMGATE_BINARY_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __OrYNBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __OrYNBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
     }
@@ -4228,19 +5802,18 @@ void OrYNBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__OrYNBootstrap__<iksP, brP, brP::targetP::μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4RAWBINARYGATE_DYN<brP>);
+    ConfigureGateSharedMemory(__OrYNBootstrap__<iksP, brP, brP::targetP::μ>,
+                              MEM4RAWBINARYGATE_DYN<brP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __OrYNBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __OrYNBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -4288,20 +5861,19 @@ void OrNYBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__OrNYBootstrap__<brP, brP::targetP::μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4HOMGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__OrNYBootstrap__<brP, brP::targetP::μ, iksP>,
+                              MEM4HOMGATE_BINARY_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __OrNYBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __OrNYBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
     }
@@ -4347,19 +5919,18 @@ void OrNYBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__OrNYBootstrap__<iksP, brP, brP::targetP::μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4RAWBINARYGATE_DYN<brP>);
+    ConfigureGateSharedMemory(__OrNYBootstrap__<iksP, brP, brP::targetP::μ>,
+                              MEM4RAWBINARYGATE_DYN<brP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __OrNYBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __OrNYBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -4407,20 +5978,19 @@ void AndBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__AndBootstrap__<brP, brP::targetP::μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4HOMGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__AndBootstrap__<brP, brP::targetP::μ, iksP>,
+                              MEM4HOMGATE_BINARY_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __AndBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __AndBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
     }
@@ -4466,19 +6036,18 @@ void AndBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__AndBootstrap__<iksP, brP, brP::targetP::μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4RAWBINARYGATE_DYN<brP>);
+    ConfigureGateSharedMemory(__AndBootstrap__<iksP, brP, brP::targetP::μ>,
+                              MEM4RAWBINARYGATE_DYN<brP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __AndBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __AndBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -4526,20 +6095,19 @@ void AndYNBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__AndYNBootstrap__<brP, brP::targetP::μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4HOMGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__AndYNBootstrap__<brP, brP::targetP::μ, iksP>,
+                              MEM4HOMGATE_BINARY_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __AndYNBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __AndYNBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
     }
@@ -4585,19 +6153,18 @@ void AndYNBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__AndYNBootstrap__<iksP, brP, brP::targetP::μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4RAWBINARYGATE_DYN<brP>);
+    ConfigureGateSharedMemory(__AndYNBootstrap__<iksP, brP, brP::targetP::μ>,
+                              MEM4RAWBINARYGATE_DYN<brP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __AndYNBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __AndYNBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -4645,20 +6212,19 @@ void AndNYBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__AndNYBootstrap__<brP, brP::targetP::μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4HOMGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__AndNYBootstrap__<brP, brP::targetP::μ, iksP>,
+                              MEM4HOMGATE_BINARY_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __AndNYBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __AndNYBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
     }
@@ -4704,19 +6270,18 @@ void AndNYBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__AndNYBootstrap__<iksP, brP, brP::targetP::μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4RAWBINARYGATE_DYN<brP>);
+    ConfigureGateSharedMemory(__AndNYBootstrap__<iksP, brP, brP::targetP::μ>,
+                              MEM4RAWBINARYGATE_DYN<brP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __AndNYBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __AndNYBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -4764,20 +6329,19 @@ void NorBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__NorBootstrap__<brP, brP::targetP::μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4HOMGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__NorBootstrap__<brP, brP::targetP::μ, iksP>,
+                              MEM4HOMGATE_BINARY_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __NorBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __NorBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
     }
@@ -4823,19 +6387,18 @@ void NorBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__NorBootstrap__<iksP, brP, brP::targetP::μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4RAWBINARYGATE_DYN<brP>);
+    ConfigureGateSharedMemory(__NorBootstrap__<iksP, brP, brP::targetP::μ>,
+                              MEM4RAWBINARYGATE_DYN<brP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __NorBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __NorBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -4883,20 +6446,19 @@ void XorBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__XorBootstrap__<brP, brP::targetP::μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4HOMGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__XorBootstrap__<brP, brP::targetP::μ, iksP>,
+                              MEM4HOMGATE_BINARY_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __XorBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __XorBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
     }
@@ -4942,19 +6504,18 @@ void XorBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__XorBootstrap__<iksP, brP, brP::targetP::μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4RAWBINARYGATE_DYN<brP>);
+    ConfigureGateSharedMemory(__XorBootstrap__<iksP, brP, brP::targetP::μ>,
+                              MEM4RAWBINARYGATE_DYN<brP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __XorBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __XorBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -5002,20 +6563,19 @@ void XnorBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__XnorBootstrap__<brP, brP::targetP::μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4HOMGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__XnorBootstrap__<brP, brP::targetP::μ, iksP>,
+                              MEM4HOMGATE_BINARY_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __XnorBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __XnorBootstrap__<brP, brP::targetP::μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
-               MEM4HOMGATE_DYN<typename brP::targetP>, st>>>(
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
+               MEM4HOMGATE_BINARY_DYN<typename brP::targetP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
     }
@@ -5061,19 +6621,18 @@ void XnorBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__XnorBootstrap__<iksP, brP, brP::targetP::μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4RAWBINARYGATE_DYN<brP>);
+    ConfigureGateSharedMemory(__XnorBootstrap__<iksP, brP, brP::targetP::μ>,
+                              MEM4RAWBINARYGATE_DYN<brP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __XnorBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                 *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __XnorBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4RAWBINARYGATE_DYN<brP>, st>>>(
                 out, in0, in1, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -5096,7 +6655,7 @@ void CopyBootstrap(typename P::T* const out, const typename P::T* const in,
                    const cudaStream_t st, const int gpuNum)
 {
     __CopyBootstrap__<P>
-        <<<1, std::min(P::n + 1, NUM_THREAD4HOMGATE<TFHEpp::lvl1param>), 0,
+        <<<1, std::min(P::n + 1, NUM_THREAD4BLOCKBINARY_GATE<TFHEpp::lvl1param>), 0,
            st>>>(out, in);
     CuCheckError();
 }
@@ -5113,7 +6672,7 @@ void NotBootstrap(typename P::T* const out, const typename P::T* const in,
                   const cudaStream_t st, const int gpuNum)
 {
     __NotBootstrap__<P>
-        <<<1, std::min(P::n + 1, NUM_THREAD4HOMGATE<TFHEpp::lvl1param>), 0,
+        <<<1, std::min(P::n + 1, NUM_THREAD4BLOCKBINARY_GATE<TFHEpp::lvl1param>), 0,
            st>>>(out, in);
     CuCheckError();
 }
@@ -5156,19 +6715,18 @@ void MuxBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__MuxBootstrap__<brP, μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4MUXGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__MuxBootstrap__<brP, μ, iksP>,
+                              MEM4MUXGATE_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __MuxBootstrap__<brP, μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4MUXGATE_DYN<typename brP::targetP>, st>>>(
                 out, inc, in1, in0, bk_ntts_lvl02[gpuNum],
                 ksk_devs_lvl20[gpuNum], *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __MuxBootstrap__<brP, μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4MUXGATE_DYN<typename brP::targetP>, st>>>(
                 out, inc, in1, in0, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -5202,10 +6760,10 @@ void MuxBootstrap(typename brP::targetP::T* const out,
             out != inc && out != in0) {
             AndBootstrap<iksP, brP, μ>(out, inc, in1, st, gpuNum);
             constexpr size_t shared_bytes = MEM4RAWBINARYGATE_DYN<brP>;
-            CuSafeCall(cudaFuncSetAttribute(__RawMuxCombine__<iksP, brP, μ, false>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+            ConfigureGateSharedMemory(__RawMuxCombine__<iksP, brP, μ, false>,
+                                      shared_bytes);
             __RawMuxCombine__<iksP, brP, μ, false>
-                <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>, shared_bytes, st>>>(
+                <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>, shared_bytes, st>>>(
                     out, inc, in0, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                     *ntt_handlers_lvl02[gpuNum]);
             CuCheckError();
@@ -5238,19 +6796,18 @@ void MuxBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__MuxBootstrap__<iksP, brP, μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4MUXGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__MuxBootstrap__<iksP, brP, μ>,
+                              MEM4MUXGATE_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __MuxBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4MUXGATE_DYN<typename brP::targetP>, st>>>(
                 out, inc, in1, in0, bk_ntts_lvl02[gpuNum],
                 ksk_devs_lvl20[gpuNum], *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __MuxBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4MUXGATE_DYN<typename brP::targetP>, st>>>(
                 out, inc, in1, in0, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -5285,10 +6842,10 @@ void NMuxBootstrap(typename brP::targetP::T* const out,
             out != inc && out != in0) {
             AndBootstrap<iksP, brP, μ>(out, inc, in1, st, gpuNum);
             constexpr size_t shared_bytes = MEM4RAWBINARYGATE_DYN<brP>;
-            CuSafeCall(cudaFuncSetAttribute(__RawMuxCombine__<iksP, brP, μ, true>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+            ConfigureGateSharedMemory(__RawMuxCombine__<iksP, brP, μ, true>,
+                                      shared_bytes);
             __RawMuxCombine__<iksP, brP, μ, true>
-                <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>, shared_bytes, st>>>(
+                <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>, shared_bytes, st>>>(
                     out, inc, in0, bk_ntts_lvl02[gpuNum], ksk_devs_lvl20[gpuNum],
                     *ntt_handlers_lvl02[gpuNum]);
             CuCheckError();
@@ -5321,19 +6878,18 @@ void NMuxBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__NMuxBootstrap__<iksP, brP, μ>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4MUXGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__NMuxBootstrap__<iksP, brP, μ>,
+                              MEM4MUXGATE_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __NMuxBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4MUXGATE_DYN<typename brP::targetP>, st>>>(
                 out, inc, in1, in0, bk_ntts_lvl02[gpuNum],
                 ksk_devs_lvl20[gpuNum], *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __NMuxBootstrap__<iksP, brP, μ>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4MUXGATE_DYN<typename brP::targetP>, st>>>(
                 out, inc, in1, in0, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);
@@ -5382,19 +6938,18 @@ void NMuxBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
-    cudaFuncSetAttribute(__NMuxBootstrap__<brP, μ, iksP>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         MEM4MUXGATE_DYN<typename brP::targetP>);
+    ConfigureGateSharedMemory(__NMuxBootstrap__<brP, μ, iksP>,
+                              MEM4MUXGATE_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
         __NMuxBootstrap__<brP, μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4MUXGATE_DYN<typename brP::targetP>, st>>>(
                 out, inc, in1, in0, bk_ntts_lvl02[gpuNum],
                 ksk_devs_lvl20[gpuNum], *ntt_handlers_lvl02[gpuNum]);
     }
     else {
         __NMuxBootstrap__<brP, μ, iksP>
-            <<<1, NUM_THREAD4HOMGATE<typename brP::targetP>,
+            <<<1, NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>,
                MEM4MUXGATE_DYN<typename brP::targetP>, st>>>(
                 out, inc, in1, in0, bk_ntts[gpuNum], ksk_devs[gpuNum],
                 *ntt_handlers[gpuNum]);

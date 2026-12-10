@@ -83,7 +83,7 @@ BlockBinaryModSwitchCorrection(const typename P::domainP::T* in0,
     constexpr uint32_t shift = std::numeric_limits<T>::digits - 1 - P::targetP::nbit;
     constexpr T rounding = T{1} << (shift - 1);
     __shared__ Signed correction;
-#if defined(USE_HIP_WAVE_MODSWITCH_CORRECTION) || (defined(USE_CUDA_WARP_MODSWITCH_CORRECTION) && defined(__CUDA_ARCH__) && \
+#if defined(USE_HIP_WAVE_MODSWITCH_CORRECTION) || ((defined(USE_CUDA_WARP_MODSWITCH_CORRECTION) || defined(USE_GPU_FFT)) && defined(__CUDA_ARCH__) && \
     __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP))
     if constexpr (sizeof(T) == 2 && uint64_t(count) * rounding <= ((uint64_t{1} << (std::numeric_limits<T>::digits - 1)) - 1)) {
         if (ThisThreadRankInBlock() < 32) {
@@ -280,12 +280,16 @@ __device__ inline void Accumulate(
                       : P::targetP::k * P::targetP::lₐ + digit;
             if (tid < HALF_N) {
                 double2 fft_val = sh_fft[tid];
+                const uint32_t bk_idx =
+                    USE_GPU_FFT_256_BLOCK_BINARY<typename P::targetP>
+                        ? ((tid & 1) ? ((HALF_N >> 1) + (tid >> 1)) : (tid >> 1))
+                        : tid;
 #pragma unroll
                 for (int out_k = 0; out_k <= P::targetP::k; out_k++) {
                     double2 bk_val = __ldg(
                         &tgsw_fft[((P::targetP::k + 1) * digit_linear + out_k) *
                                       HALF_N +
-                                  tid]);
+                                  bk_idx]);
                     if constexpr (LOW_LDS)
                         local_accum[out_k] += fft_val * bk_val;
                     else
@@ -345,13 +349,378 @@ __device__ inline void Accumulate(
 }
 
 #ifdef USE_BLOCK_BINARY
+// 256-thread register-handoff block-binary GPU-FFT external product for N=1024.
+// All 256 threads stay active throughout forward/inverse transforms, avoiding
+// shared-memory round trips after forward FFT and before inverse FFT, fusing
+// Stage 0 with fold+twist and Stage 8 with untwist+torus-add, and using the
+// exact even/odd monomial symmetry at adjacent bit-reversed frequencies.
 template <class P>
+__device__ inline void AccumulateBlockBinary256FFT(
+    typename P::targetP::T* const trlwe,
+    double2* const sh_fft, const uint32_t block,
+    const uint32_t bara0, const uint32_t bara1,
+    const double2* const bk,
+    const CuNTTHandler<P::targetP::n, sizeof(typename P::targetP::T) * 8> ntt)
+{
+    using targetP = typename P::targetP;
+    using T = typename targetP::T;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;      // 512
+    constexpr uint32_t QUARTER_N = N >> 2;   // 256
+    constexpr uint32_t ROWS = BootstrappingTRGSWRows<targetP>;
+    constexpr size_t TRGSW_SIZE = ROWS * (targetP::k + 1) * HALF_N;
+    static_assert(N == 1024 && P::domainP::ell == 2);
+    static_assert(targetP::l̅ == 1 && targetP::l̅ₐ == 1,
+                  "Block-binary GPU bootstrapping requires single decomposition");
+
+    const uint32_t tid = ThisThreadRankInBlock();
+    const double2* const xai_fft =
+        sizeof(T) == 4 ? block_xai_fft : block_xai_fft_lvl02;
+
+    // Adjacent bit-reversed frequencies 2*tid and 2*tid+1 evaluate at z and -z.
+    // Even frequencies are stored contiguously in [0..255] for stride-1 loads.
+    const double2 x0_u = __ldg(&xai_fft[bara0 * HALF_N + tid]);
+    const double2 x1_u = __ldg(&xai_fft[bara1 * HALF_N + tid]);
+    const bool bara0_odd = (bara0 & 1U) != 0;
+    const bool bara1_odd = (bara1 & 1U) != 0;
+
+    double2 local_accum_u[targetP::k + 1];
+    double2 local_accum_v[targetP::k + 1];
+#pragma unroll
+    for (int out = 0; out <= targetP::k; ++out) {
+        local_accum_u[out] = {0.0, 0.0};
+        local_accum_v[out] = {0.0, 0.0};
+    }
+
+    const size_t block_bk_base = static_cast<size_t>(block * 2) * TRGSW_SIZE;
+
+#pragma unroll 1
+    for (int component = 0; component <= targetP::k; ++component) {
+        const bool nonce = component < targetP::k;
+        const uint32_t digits = nonce ? targetP::lₐ : targetP::l;
+        const uint32_t basebit = nonce ? targetP::Bgₐbit : targetP::Bgbit;
+        const uint32_t base = nonce ? targetP::Bgₐ : targetP::Bg;
+        const uint32_t mask = base - 1;
+        const int32_t halfbase = base >> 1;
+        T decomp_offset = 0;
+        for (uint32_t digit = 1; digit <= digits; ++digit)
+            decomp_offset +=
+                static_cast<T>(halfbase)
+                << (std::numeric_limits<T>::digits - digit * basebit);
+        const T roundoffset =
+            static_cast<T>(1)
+            << (std::numeric_limits<T>::digits - digits * basebit - 1);
+        const T total_offset = decomp_offset + roundoffset;
+
+#pragma unroll 1
+        for (uint32_t digit = 0; digit < digits; ++digit) {
+            const uint32_t shift =
+                std::numeric_limits<T>::digits - (digit + 1) * basebit;
+            const T c0 = trlwe[component * N + tid] + total_offset;
+            const T c1 = trlwe[component * N + tid + HALF_N] + total_offset;
+            const T c2 = trlwe[component * N + tid + QUARTER_N] + total_offset;
+            const T c3 =
+                trlwe[component * N + tid + QUARTER_N + HALF_N] + total_offset;
+            const int32_t d0 = static_cast<int32_t>((c0 >> shift) & mask) - halfbase;
+            const int32_t d1 = static_cast<int32_t>((c1 >> shift) & mask) - halfbase;
+            const int32_t d2 = static_cast<int32_t>((c2 >> shift) & mask) - halfbase;
+            const int32_t d3 = static_cast<int32_t>((c3 >> shift) & mask) - halfbase;
+
+            const double2 tw0 = double2{static_cast<double>(d0),
+                                        static_cast<double>(d1)} *
+                                __ldg(&ntt.twist_[tid]);
+            const double2 tw1 = double2{static_cast<double>(d2),
+                                        static_cast<double>(d3)} *
+                                __ldg(&ntt.twist_[tid + QUARTER_N]);
+
+            // Fused Stage 0 (stride 256, root = 1) directly into shared memory.
+            sh_fft[tid] = tw0 + tw1;
+            sh_fft[tid + QUARTER_N] = tw0 - tw1;
+            __syncthreads();
+
+            double2 reg_u, reg_v;
+            GPUFFTForward512ToRegs(sh_fft, ntt.forward_root_, tid, reg_u, reg_v);
+
+            const double2 x0_v = bara0_odd ? double2{-x0_u.x - 2.0, -x0_u.y} : x0_u;
+            const double2 x1_v = bara1_odd ? double2{-x1_u.x - 2.0, -x1_u.y} : x1_u;
+
+            // Factor d * (bk0 * x0 + bk1 * x1) = (d * x0) * bk0 + (d * x1) * bk1.
+            // BSK polynomials are even/odd-split so all warp loads are stride-1.
+            const double2 u0 = reg_u * x0_u;
+            const double2 u1 = reg_u * x1_u;
+            const uint32_t row = nonce ? component * targetP::lₐ + digit
+                                       : targetP::k * targetP::lₐ + digit;
+            const size_t row_base0 =
+                block_bk_base + (row * (targetP::k + 1)) * HALF_N + tid;
+            const size_t row_base1 = row_base0 + TRGSW_SIZE;
+
+            double2 bk0_u[targetP::k + 1];
+            double2 bk1_u[targetP::k + 1];
+#pragma unroll
+            for (int out = 0; out <= targetP::k; ++out) {
+                bk0_u[out] = __ldg(bk + row_base0 + out * HALF_N);
+                bk1_u[out] = __ldg(bk + row_base1 + out * HALF_N);
+            }
+            const double2 v0 = reg_v * x0_v;
+            const double2 v1 = reg_v * x1_v;
+            double2 bk0_v[targetP::k + 1];
+            double2 bk1_v[targetP::k + 1];
+#pragma unroll
+            for (int out = 0; out <= targetP::k; ++out) {
+                bk0_v[out] = __ldg(bk + row_base0 + out * HALF_N + QUARTER_N);
+                bk1_v[out] = __ldg(bk + row_base1 + out * HALF_N + QUARTER_N);
+            }
+#pragma unroll
+            for (int out = 0; out <= targetP::k; ++out) {
+                complex_madd(local_accum_u[out], u0, bk0_u[out]);
+                complex_madd(local_accum_u[out], u1, bk1_u[out]);
+                complex_madd(local_accum_v[out], v0, bk0_v[out]);
+                complex_madd(local_accum_v[out], v1, bk1_v[out]);
+            }
+            __syncthreads();
+        }
+    }
+
+    constexpr double denorm =
+        sizeof(T) == 4 ? 4294967296.0 : 18446744073709551616.0;
+
+#pragma unroll
+    for (int component = 0; component <= targetP::k; ++component) {
+        double2 out_lo, out_hi;
+        GPUFFTInverse512FromRegs(sh_fft, ntt.inverse_root_, tid,
+                                 local_accum_u[component],
+                                 local_accum_v[component], out_lo, out_hi);
+
+        const double2 val_lo = out_lo * __ldg(&ntt.untwist_[tid]);
+        const double2 val_hi = out_hi * __ldg(&ntt.untwist_[tid + QUARTER_N]);
+        if constexpr (sizeof(T) == 4) {
+            trlwe[component * N + tid] += static_cast<T>(
+                static_cast<int32_t>(llrint(val_lo.x * denorm)));
+            trlwe[component * N + tid + HALF_N] += static_cast<T>(
+                static_cast<int32_t>(llrint(val_lo.y * denorm)));
+            trlwe[component * N + tid + QUARTER_N] += static_cast<T>(
+                static_cast<int32_t>(llrint(val_hi.x * denorm)));
+            trlwe[component * N + tid + QUARTER_N + HALF_N] += static_cast<T>(
+                static_cast<int32_t>(llrint(val_hi.y * denorm)));
+        }
+        else {
+            trlwe[component * N + tid] +=
+                static_cast<T>(double_to_torus64(val_lo.x * denorm));
+            trlwe[component * N + tid + HALF_N] +=
+                static_cast<T>(double_to_torus64(val_lo.y * denorm));
+            trlwe[component * N + tid + QUARTER_N] +=
+                static_cast<T>(double_to_torus64(val_hi.x * denorm));
+            trlwe[component * N + tid + QUARTER_N + HALF_N] +=
+                static_cast<T>(double_to_torus64(val_hi.y * denorm));
+        }
+        __syncthreads();
+    }
+}
+
+/**
+ * 2-gate-per-CTA 256-thread GPU-FFT block-binary accumulator.
+ * Processes two independent gates in one CTA so each BSK block is loaded once
+ * and shared across both gates, halving L1/L2 BSK traffic and doubling FP64 ILP
+ * without any cross-CTA synchronization or global intermediate buffers.
+ */
+template <class P>
+__device__ inline void AccumulateBlockBinary256FFT2x(
+    typename P::targetP::T* const trlwe0,
+    typename P::targetP::T* const trlwe1,
+    double2* const sh_fft, const uint32_t block,
+    const uint32_t bara0_g0, const uint32_t bara1_g0,
+    const uint32_t bara0_g1, const uint32_t bara1_g1,
+    const double2* const bk,
+    const CuNTTHandler<P::targetP::n, sizeof(typename P::targetP::T) * 8> ntt)
+{
+    using targetP = typename P::targetP;
+    using T = typename targetP::T;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr uint32_t QUARTER_N = HALF_N >> 1;
+    constexpr uint32_t ROWS = BootstrappingTRGSWRows<targetP>;
+    constexpr size_t TRGSW_SIZE = ROWS * (targetP::k + 1) * HALF_N;
+    static_assert(N == 1024 && P::domainP::ell == 2 &&
+                  targetP::l == targetP::lₐ && targetP::Bgbit == targetP::Bgₐbit);
+
+    const uint32_t tid = ThisThreadRankInBlock();
+    const double2* const xai_fft =
+        sizeof(T) == 4 ? block_xai_fft : block_xai_fft_lvl02;
+
+    const double2 x0_u_g0 = __ldg(&xai_fft[bara0_g0 * HALF_N + tid]);
+    const double2 x1_u_g0 = __ldg(&xai_fft[bara1_g0 * HALF_N + tid]);
+    const double2 x0_u_g1 = __ldg(&xai_fft[bara0_g1 * HALF_N + tid]);
+    const double2 x1_u_g1 = __ldg(&xai_fft[bara1_g1 * HALF_N + tid]);
+    const bool odd0_g0 = (bara0_g0 & 1U) != 0;
+    const bool odd1_g0 = (bara1_g0 & 1U) != 0;
+    const bool odd0_g1 = (bara0_g1 & 1U) != 0;
+    const bool odd1_g1 = (bara1_g1 & 1U) != 0;
+
+    double2 acc0_u[targetP::k + 1];
+    double2 acc0_v[targetP::k + 1];
+    double2 acc1_u[targetP::k + 1];
+    double2 acc1_v[targetP::k + 1];
+#pragma unroll
+    for (int out = 0; out <= targetP::k; ++out) {
+        acc0_u[out] = {0.0, 0.0};
+        acc0_v[out] = {0.0, 0.0};
+        acc1_u[out] = {0.0, 0.0};
+        acc1_v[out] = {0.0, 0.0};
+    }
+
+    const size_t block_bk_base = static_cast<size_t>(block * 2) * TRGSW_SIZE;
+    constexpr uint32_t mask = targetP::Bg - 1;
+    constexpr int32_t halfbase = targetP::Bg >> 1;
+    constexpr T total_offset = offsetgen<targetP>() +
+        (T{1} << (std::numeric_limits<T>::digits - targetP::l * targetP::Bgbit - 1));
+
+#pragma unroll 1
+    for (uint32_t row = 0; row < ROWS; ++row) {
+        const uint32_t component = row / targetP::l;
+        const uint32_t digit = row % targetP::l;
+        const uint32_t shift =
+            std::numeric_limits<T>::digits - (digit + 1) * targetP::Bgbit;
+
+        const double2 tw_lo = __ldg(&ntt.twist_[tid]);
+        const double2 tw_hi = __ldg(&ntt.twist_[tid + QUARTER_N]);
+
+        // Gate 0: decompose + fold + twist + Stage 0 -> Forward FFT
+        {
+            const T c0 = trlwe0[component * N + tid] + total_offset;
+            const T c1 = trlwe0[component * N + tid + HALF_N] + total_offset;
+            const T c2 = trlwe0[component * N + tid + QUARTER_N] + total_offset;
+            const T c3 = trlwe0[component * N + tid + QUARTER_N + HALF_N] + total_offset;
+            const int32_t d0 = static_cast<int32_t>((c0 >> shift) & mask) - halfbase;
+            const int32_t d1 = static_cast<int32_t>((c1 >> shift) & mask) - halfbase;
+            const int32_t d2 = static_cast<int32_t>((c2 >> shift) & mask) - halfbase;
+            const int32_t d3 = static_cast<int32_t>((c3 >> shift) & mask) - halfbase;
+            const double2 f_lo = double2{static_cast<double>(d0), static_cast<double>(d1)} * tw_lo;
+            const double2 f_hi = double2{static_cast<double>(d2), static_cast<double>(d3)} * tw_hi;
+            sh_fft[tid] = f_lo + f_hi;
+            sh_fft[tid + QUARTER_N] = f_lo - f_hi;
+            __syncthreads();
+        }
+        double2 g0_u, g0_v;
+        GPUFFTForward512ToRegs(sh_fft, ntt.forward_root_, tid, g0_u, g0_v);
+        __syncthreads();
+
+        // Gate 1: decompose + fold + twist + Stage 0 -> Forward FFT
+        {
+            const T c0 = trlwe1[component * N + tid] + total_offset;
+            const T c1 = trlwe1[component * N + tid + HALF_N] + total_offset;
+            const T c2 = trlwe1[component * N + tid + QUARTER_N] + total_offset;
+            const T c3 = trlwe1[component * N + tid + QUARTER_N + HALF_N] + total_offset;
+            const int32_t d0 = static_cast<int32_t>((c0 >> shift) & mask) - halfbase;
+            const int32_t d1 = static_cast<int32_t>((c1 >> shift) & mask) - halfbase;
+            const int32_t d2 = static_cast<int32_t>((c2 >> shift) & mask) - halfbase;
+            const int32_t d3 = static_cast<int32_t>((c3 >> shift) & mask) - halfbase;
+            const double2 f_lo = double2{static_cast<double>(d0), static_cast<double>(d1)} * tw_lo;
+            const double2 f_hi = double2{static_cast<double>(d2), static_cast<double>(d3)} * tw_hi;
+            sh_fft[tid] = f_lo + f_hi;
+            sh_fft[tid + QUARTER_N] = f_lo - f_hi;
+            __syncthreads();
+        }
+        double2 g1_u, g1_v;
+        GPUFFTForward512ToRegs(sh_fft, ntt.forward_root_, tid, g1_u, g1_v);
+
+        const double2 x0_v_g0 = odd0_g0 ? double2{-x0_u_g0.x - 2.0, -x0_u_g0.y} : x0_u_g0;
+        const double2 x1_v_g0 = odd1_g0 ? double2{-x1_u_g0.x - 2.0, -x1_u_g0.y} : x1_u_g0;
+        const double2 x0_v_g1 = odd0_g1 ? double2{-x0_u_g1.x - 2.0, -x0_u_g1.y} : x0_u_g1;
+        const double2 x1_v_g1 = odd1_g1 ? double2{-x1_u_g1.x - 2.0, -x1_u_g1.y} : x1_u_g1;
+
+        const double2 u0_0 = g0_u * x0_u_g0;
+        const double2 u1_0 = g0_u * x1_u_g0;
+        const double2 u0_1 = g1_u * x0_u_g1;
+        const double2 u1_1 = g1_u * x1_u_g1;
+        const double2 v0_0 = g0_v * x0_v_g0;
+        const double2 v1_0 = g0_v * x1_v_g0;
+        const double2 v0_1 = g1_v * x0_v_g1;
+        const double2 v1_1 = g1_v * x1_v_g1;
+
+        const size_t row_base0 =
+            block_bk_base + (row * (targetP::k + 1)) * HALF_N + tid;
+        const size_t row_base1 = row_base0 + TRGSW_SIZE;
+
+#pragma unroll
+        for (int out = 0; out <= targetP::k; ++out) {
+            const double2 bk0_u = __ldg(bk + row_base0 + out * HALF_N);
+            const double2 bk1_u = __ldg(bk + row_base1 + out * HALF_N);
+            const double2 bk0_v = __ldg(bk + row_base0 + out * HALF_N + QUARTER_N);
+            const double2 bk1_v = __ldg(bk + row_base1 + out * HALF_N + QUARTER_N);
+            complex_madd(acc0_u[out], u0_0, bk0_u);
+            complex_madd(acc0_u[out], u1_0, bk1_u);
+            complex_madd(acc1_u[out], u0_1, bk0_u);
+            complex_madd(acc1_u[out], u1_1, bk1_u);
+            complex_madd(acc0_v[out], v0_0, bk0_v);
+            complex_madd(acc0_v[out], v1_0, bk1_v);
+            complex_madd(acc1_v[out], v0_1, bk0_v);
+            complex_madd(acc1_v[out], v1_1, bk1_v);
+        }
+        __syncthreads();
+    }
+
+    constexpr double denorm =
+        sizeof(T) == 4 ? 4294967296.0 : 18446744073709551616.0;
+    const double2 utw_lo = __ldg(&ntt.untwist_[tid]);
+    const double2 utw_hi = __ldg(&ntt.untwist_[tid + QUARTER_N]);
+
+#pragma unroll
+    for (int component = 0; component <= targetP::k; ++component) {
+        double2 out_lo, out_hi;
+        GPUFFTInverse512FromRegs(sh_fft, ntt.inverse_root_, tid,
+                                 acc0_u[component], acc0_v[component],
+                                 out_lo, out_hi);
+        const double2 val_lo = out_lo * utw_lo;
+        const double2 val_hi = out_hi * utw_hi;
+        if constexpr (sizeof(T) == 4) {
+            trlwe0[component * N + tid] += static_cast<T>(static_cast<int32_t>(llrint(val_lo.x * denorm)));
+            trlwe0[component * N + tid + HALF_N] += static_cast<T>(static_cast<int32_t>(llrint(val_lo.y * denorm)));
+            trlwe0[component * N + tid + QUARTER_N] += static_cast<T>(static_cast<int32_t>(llrint(val_hi.x * denorm)));
+            trlwe0[component * N + tid + QUARTER_N + HALF_N] += static_cast<T>(static_cast<int32_t>(llrint(val_hi.y * denorm)));
+        } else {
+            trlwe0[component * N + tid] += static_cast<T>(double_to_torus64(val_lo.x * denorm));
+            trlwe0[component * N + tid + HALF_N] += static_cast<T>(double_to_torus64(val_lo.y * denorm));
+            trlwe0[component * N + tid + QUARTER_N] += static_cast<T>(double_to_torus64(val_hi.x * denorm));
+            trlwe0[component * N + tid + QUARTER_N + HALF_N] += static_cast<T>(double_to_torus64(val_hi.y * denorm));
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int component = 0; component <= targetP::k; ++component) {
+        double2 out_lo, out_hi;
+        GPUFFTInverse512FromRegs(sh_fft, ntt.inverse_root_, tid,
+                                 acc1_u[component], acc1_v[component],
+                                 out_lo, out_hi);
+        const double2 val_lo = out_lo * utw_lo;
+        const double2 val_hi = out_hi * utw_hi;
+        if constexpr (sizeof(T) == 4) {
+            trlwe1[component * N + tid] += static_cast<T>(static_cast<int32_t>(llrint(val_lo.x * denorm)));
+            trlwe1[component * N + tid + HALF_N] += static_cast<T>(static_cast<int32_t>(llrint(val_lo.y * denorm)));
+            trlwe1[component * N + tid + QUARTER_N] += static_cast<T>(static_cast<int32_t>(llrint(val_hi.x * denorm)));
+            trlwe1[component * N + tid + QUARTER_N + HALF_N] += static_cast<T>(static_cast<int32_t>(llrint(val_hi.y * denorm)));
+        } else {
+            trlwe1[component * N + tid] += static_cast<T>(double_to_torus64(val_lo.x * denorm));
+            trlwe1[component * N + tid + HALF_N] += static_cast<T>(double_to_torus64(val_lo.y * denorm));
+            trlwe1[component * N + tid + QUARTER_N] += static_cast<T>(double_to_torus64(val_hi.x * denorm));
+            trlwe1[component * N + tid + QUARTER_N + HALF_N] += static_cast<T>(double_to_torus64(val_hi.y * denorm));
+        }
+        __syncthreads();
+    }
+}
+
+template <class P, bool Use256 = false>
 __device__ inline void AccumulateBlockBinary(
     typename P::targetP::T* const trlwe,
     NTTValueFor<P::targetP::n, sizeof(typename P::targetP::T) * 8>* const sh_acc_ntt, const uint32_t block,
     const uint32_t* const bara, const NTTValueFor<P::targetP::n, sizeof(typename P::targetP::T) * 8>* const bk,
     const CuNTTHandler<P::targetP::n, sizeof(typename P::targetP::T) * 8> ntt)
 {
+    if constexpr (Use256 && USE_GPU_FFT_256_BLOCK_BINARY<typename P::targetP> &&
+                  P::domainP::ell == 2) {
+        AccumulateBlockBinary256FFT<P>(trlwe, sh_acc_ntt, block, bara[0],
+                                       bara[1], bk, ntt);
+        return;
+    }
     using targetP = typename P::targetP;
     using T = typename targetP::T;
     constexpr uint32_t N = targetP::n;
@@ -431,6 +800,10 @@ __device__ inline void AccumulateBlockBinary(
             const uint32_t row = nonce ? component * targetP::lₐ + digit
                                        : targetP::k * targetP::lₐ + digit;
             if (tid < HALF_N) {
+                const uint32_t split_tid =
+                    USE_GPU_FFT_256_BLOCK_BINARY<targetP>
+                        ? ((tid & 1U) ? ((HALF_N >> 1) + (tid >> 1)) : (tid >> 1))
+                        : tid;
 #pragma unroll
                 for (int out_component = 0; out_component <= targetP::k;
                      out_component++) {
@@ -442,11 +815,11 @@ __device__ inline void AccumulateBlockBinary(
                             block * P::domainP::ell + offset;
                         const size_t poly_index =
                             (row * (targetP::k + 1) + out_component) * HALF_N +
-                            tid;
+                            split_tid;
                         const double2 bk_value =
                             __ldg(&bk[key_index * TRGSW_SIZE + poly_index]);
                         const double2 xai =
-                            __ldg(&xai_fft[bara[offset] * HALF_N + tid]);
+                            __ldg(&xai_fft[bara[offset] * HALF_N + split_tid]);
                         complex_madd(block_product, bk_value, xai);
                     }
                     if constexpr (LOW_LDS)
@@ -831,7 +1204,7 @@ __device__ inline void Accumulate(
     __syncthreads();
 }
 
-#if defined(USE_CUDA_PAIRED_NTT_WARP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(USE_CUDA_PAIRED_NTT_WARP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // Pair independent decomposition rows within one legacy external product.
 // Rotation, digit extraction and each torus update keep their original order.
 template <class P>
@@ -963,7 +1336,7 @@ __device__ inline void AccumulateBlockBinaryPairedNTT(
 #if defined(CUFHE_STAGED_MONOMIALS_DEVICE)
     Value* const staged_monomials = scratch + 2 * N;
 #endif
-#if defined(USE_HIP_REGISTER_MONOMIALS31) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && defined(CUFHE_STAGED_MONOMIALS_DEVICE) && defined(CUFHE_PAIRED_NTT_MADD4))
+#if defined(USE_HIP_REGISTER_MONOMIALS31) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(CUFHE_STAGED_MONOMIALS_DEVICE) && defined(CUFHE_PAIRED_NTT_MADD4))
     constexpr bool CacheMonomials = RegisterMonomials && P::domainP::ell == 2;
 #else
     constexpr bool CacheMonomials = false;
@@ -971,6 +1344,59 @@ __device__ inline void AccumulateBlockBinaryPairedNTT(
     if (exercised_policy && tid == 0)
         *exercised_policy = (CacheMonomials ? 1U : 0U) |
             (CacheMonomials && KeySwitchAfter31 ? 2U : 0U);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP) && \
+    defined(USE_CUDA_PAIRED_NTT_WARP) && defined(CUFHE_PAIRED_NTT_MADD4)
+    if constexpr (P::domainP::ell == 2 && (targetP::nbit - 6) % 2 == 0) {
+        constexpr Value p = small_ntt31::P;
+        constexpr T offset = offsetgen<targetP>() +
+            (T{1} << (32 - targetP::l * targetP::Bgbit - 1));
+#if defined(CUFHE_WORD32_REDUCTION)
+        constexpr bool canonical_transform = false;
+#else
+        constexpr bool canonical_transform = true;
+#endif
+        const bool odd0 = (bara[0] & 1) != 0;
+        const bool odd1 = (bara[1] & 1) != 0;
+        const Value x0_u = __ldg(block_xai_fft + bara[0] * N + 2 * tid);
+        const Value x1_u = __ldg(block_xai_fft + bara[1] * N + 2 * tid);
+        Value acc0_u = 0, acc0_v = 0, acc1_u = 0, acc1_v = 0;
+#pragma unroll 1
+        for (uint32_t pair = 0; pair < ROWS / 2; ++pair) {
+            if (pair > 0) __syncthreads();
+            Value u0, v0, u1, v1;
+            SmallForwardNTTPairFusedDecompToRegs31<targetP, canonical_transform>(
+                work0, work1, trlwe, pair, offset, ntt.forward_root_, tid,
+                u0, v0, u1, v1);
+            const Value x0_v = odd0 ? (p - 2u - x0_u) : x0_u;
+            const Value x1_v = odd1 ? (p - 2u - x1_u) : x1_u;
+            const Value a0_u = small_mod31_mult(u0, x0_u);
+            const Value a1_u = small_mod31_mult(u0, x1_u);
+            const Value a2_u = small_mod31_mult(u1, x0_u);
+            const Value a3_u = small_mod31_mult(u1, x1_u);
+            const Value a0_v = small_mod31_mult(v0, x0_v);
+            const Value a1_v = small_mod31_mult(v0, x1_v);
+            const Value a2_v = small_mod31_mult(v1, x0_v);
+            const Value a3_v = small_mod31_mult(v1, x1_v);
+            const size_t base = block * 2 * TRGSW_SIZE + (4 * pair) * N + 2 * tid;
+            const uint2 k0_0 = __ldg(reinterpret_cast<const uint2*>(bk + base));
+            const uint2 k1_0 = __ldg(reinterpret_cast<const uint2*>(bk + base + TRGSW_SIZE));
+            const uint2 k2_0 = __ldg(reinterpret_cast<const uint2*>(bk + base + 2 * N));
+            const uint2 k3_0 = __ldg(reinterpret_cast<const uint2*>(bk + base + TRGSW_SIZE + 2 * N));
+            acc0_u = small_mod31_madd4(a0_u, k0_0.x, a1_u, k1_0.x, a2_u, k2_0.x, a3_u, k3_0.x, acc0_u);
+            acc0_v = small_mod31_madd4(a0_v, k0_0.y, a1_v, k1_0.y, a2_v, k2_0.y, a3_v, k3_0.y, acc0_v);
+            const uint2 k0_1 = __ldg(reinterpret_cast<const uint2*>(bk + base + N));
+            const uint2 k1_1 = __ldg(reinterpret_cast<const uint2*>(bk + base + N + TRGSW_SIZE));
+            const uint2 k2_1 = __ldg(reinterpret_cast<const uint2*>(bk + base + 3 * N));
+            const uint2 k3_1 = __ldg(reinterpret_cast<const uint2*>(bk + base + 3 * N + TRGSW_SIZE));
+            acc1_u = small_mod31_madd4(a0_u, k0_1.x, a1_u, k1_1.x, a2_u, k2_1.x, a3_u, k3_1.x, acc1_u);
+            acc1_v = small_mod31_madd4(a0_v, k0_1.y, a1_v, k1_1.y, a2_v, k2_1.y, a3_v, k3_1.y, acc1_v);
+        }
+        SmallInverseNTTPairFromRegs31<targetP::nbit, true>(
+            work0, work1, acc0_u, acc0_v, acc1_u, acc1_v,
+            ntt.inverse_root_, ntt.n_inverse_, tid, trlwe);
+        return;
+    }
+#endif
     Value cached_x0[2], cached_x1[2];
     if constexpr (CacheMonomials) {
 #pragma unroll
@@ -1172,7 +1598,7 @@ __device__ inline void AccumulateBlockBinaryPairedNTT(
 #ifdef CUFHE_HAS_PAIR_NTT64
 __device__ __forceinline__ uint64_t LoadPairedMonomial64(const uint64_t* ptr)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     // The monomial table is immutable during bootstrapping. This explicit
     // readonly load gives the measured raw paired path a faster schedule.
     uint64_t value;
@@ -1200,6 +1626,88 @@ __device__ inline void AccumulateBlockBinaryPaired64(
     const uint32_t tid = ThisThreadRankInBlock();
     auto* const work0 = scratch;
     auto* const work1 = scratch + N;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP)
+    {
+        constexpr T offset = offsetgen<targetP>() +
+            (T{1} << (64 - targetP::l * targetP::Bgbit - 1));
+        const bool odd0 = (bara[0] & 1) != 0;
+        const bool odd1 = (bara[1] & 1) != 0;
+        const uint64_t x0_u = LoadPairedMonomial64(block_xai_fft_lvl02 + bara[0] * N + 2 * tid);
+        const uint64_t x1_u = LoadPairedMonomial64(block_xai_fft_lvl02 + bara[1] * N + 2 * tid);
+        auto* const accum_pair = reinterpret_cast<ulonglong2*>(scratch + 2 * N);
+#pragma unroll 1
+        for (uint32_t pair = 0; pair < ROWS / 2; ++pair) {
+            if (pair > 0) __syncthreads();
+            uint64_t u0, v0, u1, v1;
+            SmallForwardNTTPair64FusedDecompToRegs<targetP, true, NativeAdd, true>(
+                work0, work1, trlwe, 2 * pair, offset, ntt.forward_root_, tid,
+                u0, v0, u1, v1);
+            const uint64_t x0_v = odd0 ? (small_ntt::P - 2ULL - x0_u) : x0_u;
+            const uint64_t x1_v = odd1 ? (small_ntt::P - 2ULL - x1_u) : x1_u;
+            const uint64_t a0_u = small_mod64_mult<NativeAdd>(u0, x0_u);
+            const uint64_t a1_u = small_mod64_mult<NativeAdd>(u0, x1_u);
+            const uint64_t a2_u = small_mod64_mult<NativeAdd>(u1, x0_u);
+            const uint64_t a3_u = small_mod64_mult<NativeAdd>(u1, x1_u);
+            const uint64_t a0_v = small_mod64_mult<NativeAdd>(v0, x0_v);
+            const uint64_t a1_v = small_mod64_mult<NativeAdd>(v0, x1_v);
+            const uint64_t a2_v = small_mod64_mult<NativeAdd>(v1, x0_v);
+            const uint64_t a3_v = small_mod64_mult<NativeAdd>(v1, x1_v);
+            const size_t pair_base = block * 2 * TRGSW_SIZE +
+                (2 * pair * (targetP::k + 1)) * N + 2 * tid;
+#pragma unroll 1
+            for (int out = 0; out <= targetP::k; ++out) {
+                const size_t index = pair_base + out * N;
+                const ulonglong2 k0 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index));
+                const ulonglong2 k1 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + TRGSW_SIZE));
+                const ulonglong2 k2 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + (targetP::k + 1) * N));
+                const ulonglong2 k3 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + TRGSW_SIZE + (targetP::k + 1) * N));
+                const ulonglong2 prev = pair == 0
+                    ? make_ulonglong2(0ULL, 0ULL)
+                    : accum_pair[out * THREADS + tid];
+                const uint64_t res_u = small_mod64_madd4<NativeAdd>(
+                    a0_u, k0.x, a1_u, k1.x, a2_u, k2.x, a3_u, k3.x, prev.x);
+                const uint64_t res_v = small_mod64_madd4<NativeAdd>(
+                    a0_v, k0.y, a1_v, k1.y, a2_v, k2.y, a3_v, k3.y, prev.y);
+                accum_pair[out * THREADS + tid] = make_ulonglong2(res_u, res_v);
+            }
+        }
+        if constexpr (ROWS % 2 != 0) {
+            constexpr uint32_t row = ROWS - 1;
+            __syncthreads();
+            uint64_t u0, v0;
+            SmallForwardNTT64FusedDecompToRegs<targetP, true, NativeAdd>(
+                work0, trlwe, row, offset, ntt.forward_root_, tid, u0, v0);
+            const uint64_t x0_v = odd0 ? (small_ntt::P - 2ULL - x0_u) : x0_u;
+            const uint64_t x1_v = odd1 ? (small_ntt::P - 2ULL - x1_u) : x1_u;
+            const uint64_t a0_u = small_mod64_mult<NativeAdd>(u0, x0_u);
+            const uint64_t a1_u = small_mod64_mult<NativeAdd>(u0, x1_u);
+            const uint64_t a0_v = small_mod64_mult<NativeAdd>(v0, x0_v);
+            const uint64_t a1_v = small_mod64_mult<NativeAdd>(v0, x1_v);
+            const size_t row_base = block * 2 * TRGSW_SIZE +
+                (row * (targetP::k + 1)) * N + 2 * tid;
+#pragma unroll 1
+            for (int out = 0; out <= targetP::k; ++out) {
+                const size_t index = row_base + out * N;
+                const ulonglong2 k0 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index));
+                const ulonglong2 k1 = __ldg(reinterpret_cast<const ulonglong2*>(bk + index + TRGSW_SIZE));
+                const ulonglong2 prev = accum_pair[out * THREADS + tid];
+                const uint64_t res_u = small_mod64_madd2<NativeAdd>(a0_u, k0.x, a1_u, k1.x, prev.x);
+                const uint64_t res_v = small_mod64_madd2<NativeAdd>(a0_v, k0.y, a1_v, k1.y, prev.y);
+                accum_pair[out * THREADS + tid] = make_ulonglong2(res_u, res_v);
+            }
+        }
+        const ulonglong2 a0 = accum_pair[tid];
+        const ulonglong2 a1 = accum_pair[THREADS + tid];
+        SmallInverseNTTPair64FromRegs<targetP::nbit, NativeAdd, true, true>(
+            work0, work1, a0.x, a0.y, a1.x, a1.y,
+            ntt.inverse_root_, ntt.n_inverse_, tid, trlwe);
+        const ulonglong2 a2 = accum_pair[2 * THREADS + tid];
+        SmallInverseNTT64FromRegs<targetP::nbit, NativeAdd, true>(
+            work0, a2.x, a2.y,
+            ntt.inverse_root_, ntt.n_inverse_, tid, trlwe + 2 * N);
+        return;
+    }
+#endif
     constexpr bool RegisterAccum = USE_REGISTER_NTT_ACCUM<targetP>;
     uint64_t local_accum[targetP::k + 1][2] = {};
     auto* const accum = scratch + 2 * N;
@@ -1406,7 +1914,11 @@ __device__ inline void AccumulateBlockBinary(
                    USE_REGISTER_NTT_ACCUM<typename P::targetP>) &&
                   USE_PAIRED_NTT64<typename P::targetP> && P::domainP::ell == 2) {
         // Carry/compare benefits the unstaged paired raw schedule only.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP)
+        constexpr int paired_add = 2;
+#else
         constexpr int paired_add = PairUnstaged64 && !StageMonomials64 ? 2 : Native64Add;
+#endif
         AccumulateBlockBinaryPaired64<P, StageMonomials64, paired_add>(
             trlwe, sh_acc_ntt, block, bara, bk, ntt);
         return;
@@ -1463,7 +1975,7 @@ __device__ inline void AccumulateBlockBinary(
     // Adjacent NTT values of x^a-1 are equal for even a and add to -2
     // for odd a. Preserve the existing lane cache when no register tail is available.
     constexpr bool CACHE_SCALAR_MONOMIALS64 =
-#if defined(USE_HIP_SCALAR_MONOMIAL_CACHE64) || (!defined(CUFHE_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890)
+#if defined(USE_HIP_SCALAR_MONOMIAL_CACHE64) || (!defined(CUFHE_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
         sizeof(T) == 8 && NativeForwardSubtract && !StageMonomials64 &&
         P::domainP::ell == 2 && NUM_THREADS % 32 == 0;
 #else
@@ -1806,7 +2318,8 @@ __device__ inline void __BlindRotate__(
                 in[block * P::domainP::ell + offset] + roundoffset);
         }
 #ifdef USE_FFT
-        AccumulateBlockBinary<P>(out, sh_acc_ntt, block, bara, bk, ntt);
+        AccumulateBlockBinary<P, USE_GPU_FFT_256_BLOCK_BINARY<typename P::targetP>>(
+            out, sh_acc_ntt, block, bara, bk, ntt);
 #else
         AccumulateBlockBinary<P, StageMonomials64, PairUnstaged64,
 #ifdef USE_HIP_SCALAR_MONOMIAL_CACHE64
@@ -2855,10 +3368,11 @@ template <class P, int casign, int cbsign, auto offset,
           bool OutputExponentCache = false,
           bool AdjacentScalar64 =
 #ifdef CUFHE_USE_HIP
-          true>
+          true,
 #else
-          OutputExponentCache>
+          OutputExponentCache,
 #endif
+          bool PairUnstaged64 = false>
 __device__ inline void __BlindRotatePreAdd__(
     typename P::targetP::T* const out, const typename P::domainP::T* const in0,
     const typename P::domainP::T* const in1,
@@ -2870,7 +3384,7 @@ __device__ inline void __BlindRotatePreAdd__(
         reinterpret_cast<NTTValueFor<P::targetP::n, sizeof(typename P::targetP::T) * 8>*>(dynamic_shared);
 
 #if defined(USE_BLOCK_BINARY) && !defined(USE_FFT) && (!defined(CUFHE_USE_HIP) || defined(USE_HIP_OUTPUT_EXPONENT_CACHE)) && \
-    (defined(USE_HIP_OUTPUT_EXPONENT_CACHE) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890))
+    (defined(USE_HIP_OUTPUT_EXPONENT_CACHE) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800))
     constexpr bool CacheOutputExponents = OutputExponentCache &&
         std::is_same_v<P, TFHEpp::lvl02param>;
 #else
@@ -2942,11 +3456,12 @@ __device__ inline void __BlindRotatePreAdd__(
             }
         }
 #ifdef USE_FFT
-        AccumulateBlockBinary<P>(out, sh_acc_ntt, block, bara, bk, ntt);
+        AccumulateBlockBinary<P, USE_GPU_FFT_256_BLOCK_BINARY<typename P::targetP>>(
+            out, sh_acc_ntt, block, bara, bk, ntt);
 #else
         // Keep the multi-sample batch schedule unchanged. Scalar callers can
         // select the measured register/vector schedule independently of metadata.
-        AccumulateBlockBinary<P, false, false, NativeForwardSubtract, 0,
+        AccumulateBlockBinary<P, false, PairUnstaged64, NativeForwardSubtract, 0,
                               RegisterMonomials31, true, true, AdjacentScalar64>(
             out, sh_acc_ntt, block, bara, bk, ntt);
 #endif

@@ -57,6 +57,11 @@
 #define CUFHE_COOPERATIVE_NAND 1
 #endif
 
+#if defined(USE_BLOCK_BINARY) && defined(USE_FFT) && defined(USE_GPU_FFT) && \
+    !defined(USE_KEY_BUNDLE) && !defined(CUFHE_USE_HIP) && CUDART_VERSION >= 11040
+#define CUFHE_COOPERATIVE_FFT_NAND 1
+#endif
+
 namespace cufhe {
 
 // The 64-bit CUDA option leaves all 31-bit transform schedules unchanged.
@@ -242,7 +247,7 @@ small_mod64_add(SmallNTTValue a, SmallNTTValue b)
     return (uint64_t(outhi) << 32) | outlo;
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(CUFHE_USE_HIP)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP)
     if constexpr (NativeAdd == 1) {
         uint32_t lo, hi;
         // The second carry is exactly sum >= p, since 2^64-p = UINT32_MAX.
@@ -301,7 +306,7 @@ small_mod64_sub_borrow(SmallNTTValue a, SmallNTTValue b)
     return small_mod64_sub(a, b);
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(CUFHE_USE_HIP)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP)
     uint32_t lo, hi;
     // Export the full-width borrow directly, then subtract its existing
     // Goldilocks correction. Publish outputs after consuming every input.
@@ -746,7 +751,7 @@ ntt_abs_to_torus64_goldilocks(SmallNTTValue val)
 __host__ __device__ __forceinline__ uint64_t
 ntt_magnitude_to_torus64_goldilocks(SmallNTTValue val)
 {
-#if defined(USE_HIP_FAST_TORUS64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(CUFHE_USE_HIP))
+#if defined(USE_HIP_FAST_TORUS64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP))
     const uint32_t hi = static_cast<uint32_t>(val >> 32);
     const uint32_t lo = static_cast<uint32_t>(val);
     return val + hi + static_cast<uint64_t>(lo > hi + 0x80000000u);
@@ -768,7 +773,7 @@ ntt_mod_to_torus64(SmallNTTValue val)
         return neg ? static_cast<uint64_t>(-torus64) : torus64;
     }
     else {
-#if defined(USE_HIP_FAST_TORUS64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(CUFHE_USE_HIP))
+#if defined(USE_HIP_FAST_TORUS64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP))
         if constexpr (DirectSigned) {
             // For a canonical residue v=h*2^32+l, combine the existing signed
             // magnitude conversion into v+h+(l>threshold), modulo 2^64.
@@ -1472,7 +1477,7 @@ __device__ __forceinline__ void SmallInverseNTT(
                 if ((N_POWER - 6) % 2 == 0 && lp == (N_POWER - 6) / 2 - 1) {
                     SmallGentlemanSandeUnit<N_POWER, Q_BITS, NativeAdd>(a, b, root0_lo);
                     SmallGentlemanSandeUnit<N_POWER, Q_BITS, NativeAdd>(c, d, root0_hi);
-#if defined(USE_HIP_SCALED_INVERSE64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(CUFHE_USE_HIP))
+#if defined(USE_HIP_SCALED_INVERSE64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP))
                     SmallGentlemanSandeGoldilocksScaledUnit<N_POWER, NativeAdd>(a, c, root1);
                     SmallGentlemanSandeGoldilocksScaledUnit<N_POWER, NativeAdd>(b, d, root1);
 #else
@@ -1505,7 +1510,7 @@ __device__ __forceinline__ void SmallInverseNTT(
         if constexpr (Q_BITS == 64) {
             // Entry 1 is pre-scaled by 1/N, so this final butterfly also
             // performs the inverse normalization.
-#if defined(USE_HIP_SCALED_INVERSE64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(CUFHE_USE_HIP))
+#if defined(USE_HIP_SCALED_INVERSE64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP))
             SmallGentlemanSandeGoldilocksScaledUnit<N_POWER, NativeAdd>(
                 sh[in_shared_address], sh[in_shared_address + t],
                 d_const_inverse_root_64[1]);
@@ -1682,6 +1687,435 @@ __device__ __forceinline__ void SmallInverseNTTWarpPair31(
     const int address = ((tid >> 5) << 5) + tid;
     sh0[address] = u0; sh0[address + 32] = v0;
     sh1[address] = u1; sh1[address + 32] = v1;
+}
+
+template <int N_POWER, bool CanonicalOutput = true>
+__device__ __forceinline__ void SmallForwardNTTWarpPair31ToRegs(
+    const uint32_t* sh0, const uint32_t* sh1, const uint32_t* roots, int tid,
+    uint32_t& u0, uint32_t& v0, uint32_t& u1, uint32_t& v1)
+{
+    const int address = ((tid >> 5) << 5) + tid;
+    u0 = sh0[address]; v0 = sh0[address + 32];
+    u1 = sh1[address]; v1 = sh1[address + 32];
+    int shift = 5;
+    int m = 1 << (N_POWER - 6);
+    SmallNTTPairButterfly31<N_POWER, false, true, true>(u0, v0, u1, v1, roots,
+                                                        m + (tid >> shift));
+    const bool upper = (tid & 16) != 0;
+    const auto peer_u0 = SmallNTTShuffleXor(u0, 16);
+    const auto peer_v0 = SmallNTTShuffleXor(v0, 16);
+    const auto peer_u1 = SmallNTTShuffleXor(u1, 16);
+    const auto peer_v1 = SmallNTTShuffleXor(v1, 16);
+    u0 = upper ? peer_v0 : u0;
+    v0 = upper ? v0 : peer_u0;
+    u1 = upper ? peer_v1 : u1;
+    v1 = upper ? v1 : peer_u1;
+    --shift; m <<= 1;
+    SmallNTTPairButterfly31<N_POWER, false, false, true>(u0, v0, u1, v1, roots,
+                                                         m + (tid >> shift));
+#pragma unroll
+    for (int mask = 8; mask >= 1; mask >>= 1) {
+        const bool hi = (tid & mask) != 0;
+        const auto peer0 = SmallNTTShuffleXor(hi ? u0 : v0, mask);
+        const auto peer1 = SmallNTTShuffleXor(hi ? u1 : v1, mask);
+        if (hi) { u0 = peer0; u1 = peer1; }
+        else { v0 = peer0; v1 = peer1; }
+        --shift; m <<= 1;
+        SmallNTTPairButterfly31<N_POWER, false, false, true>(u0, v0, u1, v1, roots,
+                                                             m + (tid >> shift));
+    }
+#if defined(USE_CUDA_SHOUP_NTT)
+    if constexpr (CanonicalOutput) {
+        constexpr uint32_t p = small_ntt31::P;
+        u0 = u0 >= p ? u0 - p : u0;
+        v0 = v0 >= p ? v0 - p : v0;
+        u1 = u1 >= p ? u1 - p : u1;
+        v1 = v1 >= p ? v1 - p : v1;
+    }
+#endif
+}
+
+__device__ __forceinline__ uint32_t SmallNTTLoadU32CG(const uint32_t* ptr)
+{
+#if defined(__CUDA_ARCH__) && !defined(CUFHE_USE_HIP)
+    uint32_t v;
+    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return *reinterpret_cast<const volatile uint32_t*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ void SmallNTTStoreU32CG(uint32_t* ptr, uint32_t v)
+{
+#if defined(__CUDA_ARCH__) && !defined(CUFHE_USE_HIP)
+    asm volatile("st.global.cg.u32 [%0], %1;" :: "l"(ptr), "r"(v));
+#else
+    *reinterpret_cast<volatile uint32_t*>(ptr) = v;
+#endif
+}
+
+template <class targetP, bool CanonicalOutput = true, bool GlobalCG = false>
+__device__ __forceinline__ void SmallForwardNTTPairFusedDecompToRegs31(
+    uint32_t* sh0, uint32_t* sh1, const typename targetP::T* trlwe,
+    uint32_t pair, typename targetP::T decomp_offset,
+    const uint32_t* root_table, int tid,
+    uint32_t& u0, uint32_t& v0, uint32_t& u1, uint32_t& v1)
+{
+    constexpr int N_POWER = targetP::nbit;
+    constexpr uint32_t N = 1U << N_POWER;
+    constexpr int QUARTER = 1 << (N_POWER - 2);
+    static_assert(sizeof(typename targetP::T) == 4 && (N_POWER - 6) % 2 == 0);
+
+    uint32_t* const my_sh = tid < QUARTER ? sh0 : sh1;
+    const int ptid = tid & (QUARTER - 1);
+    const uint32_t row = 2 * pair + (tid < QUARTER ? 0u : 1u);
+    const uint32_t component = row / targetP::l;
+    const uint32_t digit = row % targetP::l;
+    const uint32_t shift_bits = 32 - (digit + 1) * targetP::Bgbit;
+    constexpr uint32_t mask = targetP::Bg - 1;
+    constexpr int32_t half_bg = targetP::Bg / 2;
+
+    int t_ = N_POWER - 1;
+    int m = 1;
+    int t = 1 << t_;
+
+    {
+        const int radix_t = t >> 1;
+        const typename targetP::T* const poly = trlwe + component * N;
+        auto load_decomp = [&](int idx) -> uint32_t {
+            const typename targetP::T raw =
+                GlobalCG ? SmallNTTLoadU32CG(poly + idx) : poly[idx];
+            const typename targetP::T value = raw + decomp_offset;
+            const int32_t d = static_cast<int32_t>((value >> shift_bits) & mask) - half_bg;
+            return signed_int_to_ntt_mod<N, 32>(d);
+        };
+        uint32_t a = load_decomp(ptid);
+        uint32_t b = load_decomp(ptid + radix_t);
+        uint32_t c = load_decomp(ptid + t);
+        uint32_t d = load_decomp(ptid + t + radix_t);
+#if defined(USE_CUDA_SHOUP_NTT)
+        SmallCooleyTukeyRadix4ShoupUnit(
+            a, b, c, d,
+            d_const_forward_root_31[1], d_const_forward_root_31_shoup[1],
+            d_const_forward_root_31[2], d_const_forward_root_31_shoup[2],
+            d_const_forward_root_31[3], d_const_forward_root_31_shoup[3]);
+#else
+        SmallCooleyTukeyRadix4Unit<N_POWER, 32>(
+            a, b, c, d,
+            d_const_forward_root_31[1], d_const_forward_root_31[2],
+            d_const_forward_root_31[3]);
+#endif
+        my_sh[ptid] = a;
+        my_sh[ptid + radix_t] = b;
+        my_sh[ptid + t] = c;
+        my_sh[ptid + t + radix_t] = d;
+        t >>= 2;
+        t_ -= 2;
+        m <<= 2;
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int lp = 1; lp < (N_POWER - 6) / 2; ++lp) {
+        const int radix_t = t >> 1;
+        const int group = ptid >> (t_ - 1);
+        const int offset = ptid & (radix_t - 1);
+        const int address = (group << (t_ + 1)) + offset;
+
+        const int root0_index = m + group;
+        const int root1_lo_index = (m << 1) + (group << 1);
+        const int root1_hi_index = root1_lo_index + 1;
+        uint32_t a = my_sh[address];
+        uint32_t b = my_sh[address + radix_t];
+        uint32_t c = my_sh[address + t];
+        uint32_t d = my_sh[address + t + radix_t];
+#if defined(USE_CUDA_SHOUP_NTT)
+        SmallCooleyTukeyRadix4ShoupUnit(
+            a, b, c, d,
+            d_const_forward_root_31[root0_index], d_const_forward_root_31_shoup[root0_index],
+            d_const_forward_root_31[root1_lo_index], d_const_forward_root_31_shoup[root1_lo_index],
+            d_const_forward_root_31[root1_hi_index], d_const_forward_root_31_shoup[root1_hi_index]);
+#else
+        SmallCooleyTukeyRadix4Unit<N_POWER, 32>(
+            a, b, c, d,
+            d_const_forward_root_31[root0_index],
+            d_const_forward_root_31[root1_lo_index],
+            d_const_forward_root_31[root1_hi_index]);
+#endif
+        my_sh[address] = a;
+        my_sh[address + radix_t] = b;
+        my_sh[address + t] = c;
+        my_sh[address + t + radix_t] = d;
+
+        t >>= 2;
+        t_ -= 2;
+        m <<= 2;
+        __syncthreads();
+    }
+
+    SmallForwardNTTWarpPair31ToRegs<N_POWER, CanonicalOutput>(
+        sh0, sh1, root_table, tid, u0, v0, u1, v1);
+}
+
+template <int N_POWER, bool AddToTorus = true>
+__device__ __forceinline__ void SmallInverseNTTPairFromRegs31(
+    uint32_t* sh0, uint32_t* sh1,
+    uint32_t u0, uint32_t v0, uint32_t u1, uint32_t v1,
+    const uint32_t* root_table, uint32_t n_inverse, int tid,
+    uint32_t* torus = nullptr)
+{
+    constexpr uint32_t N = 1U << N_POWER;
+    constexpr int QUARTER = 1 << (N_POWER - 2);
+    static_assert((N_POWER - 6) % 2 == 0 && N_POWER > 6);
+
+    int shift = 0;
+    int m = 1 << (N_POWER - 1);
+    SmallNTTPairButterfly31<N_POWER, true>(u0, v0, u1, v1, root_table,
+                                           m + (tid >> shift));
+#pragma unroll
+    for (int mask = 1; mask <= 8; mask <<= 1) {
+        const bool hi = (tid & mask) != 0;
+        const auto peer0 = SmallNTTShuffleXor(hi ? u0 : v0, mask);
+        const auto peer1 = SmallNTTShuffleXor(hi ? u1 : v1, mask);
+        if (hi) { u0 = peer0; u1 = peer1; }
+        else { v0 = peer0; v1 = peer1; }
+        ++shift; m >>= 1;
+        SmallNTTPairButterfly31<N_POWER, true>(u0, v0, u1, v1, root_table,
+                                               m + (tid >> shift));
+    }
+    const bool upper = (tid & 16) != 0;
+    const auto peer_u0 = SmallNTTShuffleXor(u0, 16);
+    const auto peer_v0 = SmallNTTShuffleXor(v0, 16);
+    const auto peer_u1 = SmallNTTShuffleXor(u1, 16);
+    const auto peer_v1 = SmallNTTShuffleXor(v1, 16);
+    u0 = upper ? peer_v0 : u0;
+    v0 = upper ? v0 : peer_u0;
+    u1 = upper ? peer_v1 : u1;
+    v1 = upper ? v1 : peer_u1;
+    ++shift; m >>= 1;
+    SmallNTTPairButterfly31<N_POWER, true, true>(u0, v0, u1, v1, root_table,
+                                                 m + (tid >> shift));
+    // Ensure all threads have finished reading sh0/sh1 from the last forward pass.
+    __syncthreads();
+    const int boundary = ((tid >> 5) << 5) + tid;
+    sh0[boundary] = u0; sh0[boundary + 32] = v0;
+    sh1[boundary] = u1; sh1[boundary + 32] = v1;
+    __syncthreads();
+
+    uint32_t* const my_sh = tid < QUARTER ? sh0 : sh1;
+    const int ptid = tid & (QUARTER - 1);
+    int t = 64;
+    int t_ = 6;
+    m >>= 1;
+#pragma unroll
+    for (int lp = 0; lp < (N_POWER - 6) / 2; ++lp) {
+        const int group = ptid >> t_;
+        const int offset = ptid & (t - 1);
+        const int address = (group << (t_ + 2)) + offset;
+        const int root0_lo_index = m + (group << 1);
+        const int root0_hi_index = root0_lo_index + 1;
+        const int root1_index = (m >> 1) + group;
+        const uint32_t root0_lo = d_const_inverse_root_31[root0_lo_index];
+        const uint32_t root0_hi = d_const_inverse_root_31[root0_hi_index];
+        const uint32_t root1 = d_const_inverse_root_31[root1_index];
+        uint32_t a = my_sh[address];
+        uint32_t b = my_sh[address + t];
+        uint32_t c = my_sh[address + 2 * t];
+        uint32_t d = my_sh[address + 3 * t];
+#if defined(USE_CUDA_SHOUP_NTT)
+        const uint32_t root0_lo_shoup = d_const_inverse_root_31_shoup[root0_lo_index];
+        const uint32_t root0_hi_shoup = d_const_inverse_root_31_shoup[root0_hi_index];
+        const uint32_t root1_shoup = d_const_inverse_root_31_shoup[root1_index];
+        if (lp == (N_POWER - 6) / 2 - 1) {
+            SmallGentlemanSandeShoupUnit(a, b, root0_lo, root0_lo_shoup);
+            SmallGentlemanSandeShoupUnit(c, d, root0_hi, root0_hi_shoup);
+            SmallGentlemanSandeScaledShoupUnit(a, c, root1, root1_shoup, n_inverse);
+            SmallGentlemanSandeScaledShoupUnit(b, d, root1, root1_shoup, n_inverse);
+        } else {
+            SmallGentlemanSandeRadix4ShoupUnit(
+                a, b, c, d, root0_lo, root0_lo_shoup, root0_hi, root0_hi_shoup,
+                root1, root1_shoup);
+        }
+#else
+        if (lp == (N_POWER - 6) / 2 - 1) {
+            SmallGentlemanSandeUnit<N_POWER, 32>(a, b, root0_lo);
+            SmallGentlemanSandeUnit<N_POWER, 32>(c, d, root0_hi);
+            SmallGentlemanSandeScaledUnit<N_POWER, 32>(a, c, root1, n_inverse);
+            SmallGentlemanSandeScaledUnit<N_POWER, 32>(b, d, root1, n_inverse);
+        } else {
+            SmallGentlemanSandeRadix4Unit<N_POWER, 32>(a, b, c, d, root0_lo, root0_hi, root1);
+        }
+#endif
+        if constexpr (AddToTorus) {
+            if (lp == (N_POWER - 6) / 2 - 1) {
+                uint32_t* const output = tid < QUARTER ? torus : torus + N;
+                output[address] += ntt_mod_to_torus32<N, 32>(a);
+                output[address + t] += ntt_mod_to_torus32<N, 32>(b);
+                output[address + 2 * t] += ntt_mod_to_torus32<N, 32>(c);
+                output[address + 3 * t] += ntt_mod_to_torus32<N, 32>(d);
+            } else {
+                my_sh[address] = a;
+                my_sh[address + t] = b;
+                my_sh[address + 2 * t] = c;
+                my_sh[address + 3 * t] = d;
+            }
+        } else {
+            my_sh[address] = a;
+            my_sh[address + t] = b;
+            my_sh[address + 2 * t] = c;
+            my_sh[address + 3 * t] = d;
+        }
+        t <<= 2;
+        t_ += 2;
+        m >>= 2;
+        __syncthreads();
+    }
+}
+
+template <int N_POWER, bool UniformRoot = false>
+__device__ __forceinline__ void SmallNTTInverseButterfly31(
+    uint32_t& u, uint32_t& v, const uint32_t* roots, int index)
+{
+    uint32_t root;
+#if defined(USE_CUDA_SHOUP_NTT)
+    uint32_t quotient;
+#endif
+    if constexpr (UniformRoot && N_POWER == TFHEpp::lvl1param::nbit) {
+        root = d_const_inverse_root_31[index];
+#if defined(USE_CUDA_SHOUP_NTT)
+        quotient = d_const_inverse_root_31_shoup[index];
+#endif
+    } else {
+#if (defined(USE_CUDA_PACKED_PAIRED_ROOTS) || defined(USE_HIP_PACKED_PAIRED_ROOTS)) && defined(USE_CUDA_SHOUP_NTT)
+        const uint2 pair = __ldg(
+            reinterpret_cast<const uint2*>(roots + (2U << N_POWER)) + index);
+        root = pair.x;
+        quotient = pair.y;
+#else
+        root = __ldg(&roots[index]);
+#if defined(USE_CUDA_SHOUP_NTT)
+        quotient = __ldg(&roots[(1U << N_POWER) + index]);
+#endif
+#endif
+    }
+#if defined(USE_CUDA_SHOUP_NTT)
+    SmallGentlemanSandeShoupUnit(u, v, root, quotient);
+#else
+    SmallGentlemanSandeUnit<N_POWER, 32>(u, v, root);
+#endif
+}
+
+template <int N_POWER, bool AddToTorus = true, bool GlobalCG = false>
+__device__ __forceinline__ void SmallInverseNTT31FromRegs(
+    uint32_t* sh, uint32_t u, uint32_t v,
+    const uint32_t* root_table, uint32_t n_inverse, int tid,
+    uint32_t* torus = nullptr)
+{
+    constexpr uint32_t N = 1U << N_POWER;
+    constexpr int QUARTER = 1 << (N_POWER - 2);
+    static_assert((N_POWER - 6) % 2 == 0 && N_POWER > 6);
+
+    int shift = 0;
+    int m = 1 << (N_POWER - 1);
+    SmallNTTInverseButterfly31<N_POWER>(u, v, root_table, m + (tid >> shift));
+#pragma unroll
+    for (int mask = 1; mask <= 8; mask <<= 1) {
+        const bool hi = (tid & mask) != 0;
+        const uint32_t peer = SmallNTTShuffleXor(hi ? u : v, mask);
+        if (hi) u = peer;
+        else v = peer;
+        ++shift; m >>= 1;
+        SmallNTTInverseButterfly31<N_POWER>(u, v, root_table, m + (tid >> shift));
+    }
+    const bool upper = (tid & 16) != 0;
+    const uint32_t peer_u = SmallNTTShuffleXor(u, 16);
+    const uint32_t peer_v = SmallNTTShuffleXor(v, 16);
+    u = upper ? peer_v : u;
+    v = upper ? v : peer_u;
+    ++shift; m >>= 1;
+    SmallNTTInverseButterfly31<N_POWER, true>(u, v, root_table, m + (tid >> shift));
+    __syncthreads();
+    const int boundary = ((tid >> 5) << 5) + tid;
+    sh[boundary] = u;
+    sh[boundary + 32] = v;
+    __syncthreads();
+
+    int t = 64;
+    int t_ = 6;
+    m >>= 1;
+#pragma unroll
+    for (int lp = 0; lp < (N_POWER - 6) / 2; ++lp) {
+        if (tid < QUARTER) {
+            const int group = tid >> t_;
+            const int offset = tid & (t - 1);
+            const int address = (group << (t_ + 2)) + offset;
+            const int root0_lo_index = m + (group << 1);
+            const int root0_hi_index = root0_lo_index + 1;
+            const int root1_index = (m >> 1) + group;
+            const uint32_t root0_lo = d_const_inverse_root_31[root0_lo_index];
+            const uint32_t root0_hi = d_const_inverse_root_31[root0_hi_index];
+            const uint32_t root1 = d_const_inverse_root_31[root1_index];
+            uint32_t a = sh[address];
+            uint32_t b = sh[address + t];
+            uint32_t c = sh[address + 2 * t];
+            uint32_t d = sh[address + 3 * t];
+#if defined(USE_CUDA_SHOUP_NTT)
+            const uint32_t root0_lo_shoup = d_const_inverse_root_31_shoup[root0_lo_index];
+            const uint32_t root0_hi_shoup = d_const_inverse_root_31_shoup[root0_hi_index];
+            const uint32_t root1_shoup = d_const_inverse_root_31_shoup[root1_index];
+            if (lp == (N_POWER - 6) / 2 - 1) {
+                SmallGentlemanSandeShoupUnit(a, b, root0_lo, root0_lo_shoup);
+                SmallGentlemanSandeShoupUnit(c, d, root0_hi, root0_hi_shoup);
+                SmallGentlemanSandeScaledShoupUnit(a, c, root1, root1_shoup, n_inverse);
+                SmallGentlemanSandeScaledShoupUnit(b, d, root1, root1_shoup, n_inverse);
+            } else {
+                SmallGentlemanSandeRadix4ShoupUnit(
+                    a, b, c, d, root0_lo, root0_lo_shoup, root0_hi, root0_hi_shoup,
+                    root1, root1_shoup);
+            }
+#else
+            if (lp == (N_POWER - 6) / 2 - 1) {
+                SmallGentlemanSandeUnit<N_POWER, 32>(a, b, root0_lo);
+                SmallGentlemanSandeUnit<N_POWER, 32>(c, d, root0_hi);
+                SmallGentlemanSandeScaledUnit<N_POWER, 32>(a, c, root1, n_inverse);
+                SmallGentlemanSandeScaledUnit<N_POWER, 32>(b, d, root1, n_inverse);
+            } else {
+                SmallGentlemanSandeRadix4Unit<N_POWER, 32>(a, b, c, d, root0_lo, root0_hi, root1);
+            }
+#endif
+            if constexpr (AddToTorus) {
+                if (lp == (N_POWER - 6) / 2 - 1) {
+                    auto add_to = [&](int idx, uint32_t field_val) {
+                        const uint32_t delta = ntt_mod_to_torus32<N, 32>(field_val);
+                        if constexpr (GlobalCG) {
+                            SmallNTTStoreU32CG(torus + idx, SmallNTTLoadU32CG(torus + idx) + delta);
+                        } else {
+                            torus[idx] += delta;
+                        }
+                    };
+                    add_to(address, a);
+                    add_to(address + t, b);
+                    add_to(address + 2 * t, c);
+                    add_to(address + 3 * t, d);
+                } else {
+                    sh[address] = a;
+                    sh[address + t] = b;
+                    sh[address + 2 * t] = c;
+                    sh[address + 3 * t] = d;
+                }
+            } else {
+                sh[address] = a;
+                sh[address + t] = b;
+                sh[address + 2 * t] = c;
+                sh[address + 3 * t] = d;
+            }
+        }
+        t <<= 2;
+        t_ += 2;
+        m >>= 2;
+        __syncthreads();
+    }
 }
 
 // Transform two independent polynomials with one barrier schedule.  The
@@ -2194,7 +2628,7 @@ constexpr uint32_t MIN_BLOCKS4HOMGATE =
     defined(USE_FFT) && defined(USE_GPU_FFT) && defined(USE_BLOCK_BINARY) && \
     defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800 && \
     defined(CUFHE_CUDA_FFT_MIN_BLOCKS_SM80)
-    sizeof(typename P::T) == 8 ? CUFHE_CUDA_FFT_MIN_BLOCKS_SM80 : 1;
+    (P::n == 1024 ? CUFHE_CUDA_FFT_MIN_BLOCKS_SM80 : 1);
 #elif defined(USE_CUDA_MIN_BLOCKS) && !defined(CUFHE_USE_HIP) && !defined(USE_FFT)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 #if defined(USE_CUDA_WARP_TRANSFORM64)
@@ -2289,6 +2723,33 @@ constexpr uint32_t MEM4MUXGATE_DYN =
 template <class P = TFHEpp::lvl1param>
 constexpr uint32_t NUM_THREAD4HOMGATE = P::n >> 1;
 
+// On CUDA block-binary GPU-FFT for N=1024, the half-size 512-point complex FFT
+// uses 256 active threads. Launching gate CTAs with 256 threads keeps 100% of
+// threads active across transforms, hands forward/inverse results directly in
+// registers, and allows higher SM occupancy on A100.
+template <class P = TFHEpp::lvl1param>
+constexpr bool USE_GPU_FFT_256_BLOCK_BINARY =
+#if defined(USE_GPU_FFT) && defined(USE_BLOCK_BINARY) && !defined(CUFHE_USE_HIP)
+    P::n == 1024;
+#else
+    false;
+#endif
+
+template <class P = TFHEpp::lvl1param>
+constexpr uint32_t NUM_THREAD4BLOCKBINARY_GATE =
+    USE_GPU_FFT_256_BLOCK_BINARY<P> ? (P::n >> 2) : NUM_THREAD4HOMGATE<P>;
+
+// Binary gates with prepared key-switch capture TRLWE into registers before
+// reusing dynamic shared memory for row descriptors, so only the FFT work
+// buffer (8 KiB) plus one TRLWE buffer is needed (32 KiB for lvl2, 16 KiB lvl1).
+template <class P = TFHEpp::lvl1param>
+constexpr uint32_t MEM4HOMGATE_BINARY =
+    USE_GPU_FFT_256_BLOCK_BINARY<P> ? MEM4HOMGATE_WORK<P> : MEM4HOMGATE<P>;
+
+template <class P = TFHEpp::lvl1param>
+constexpr uint32_t MEM4HOMGATE_BINARY_DYN =
+    MEM4HOMGATE_BINARY<P> + (P::k + 1) * P::n * sizeof(typename P::T);
+
 #ifdef USE_GPU_FFT
 
 //=============================================================================
@@ -2296,6 +2757,9 @@ constexpr uint32_t NUM_THREAD4HOMGATE = P::n >> 1;
 //=============================================================================
 
 #ifdef CUFHE_GPU_DEVICE_COMPILER
+extern __constant__ double2 d_const_fft_forward_root_512[512];
+extern __constant__ double2 d_const_fft_inverse_root_512[512];
+
 // double2 operator overloads for GPU-FFT path
 // (These match the tfhe-rs operators but are defined here when
 // fft_negacyclic.cuh is excluded)
@@ -2579,25 +3043,27 @@ __device__ __forceinline__ void GPUFFTForward512(
     }
     __syncthreads();
     if (tid < 256) {
-        // Boundary stage (stride 32): the following exchange is warp-local.
+        // Boundary stage (stride 32) fused with warp-local stages (stride 16..1)
+        // in registers via shfl_xor_d2(..., 16), eliminating a shared-memory
+        // round trip and warp sync.
         {
             int in_shared_address = ((tid >> 5) << 5) + tid;
-            double2 root = __ldg(&root_table[tid >> 5]);
-            double2 U = sh[in_shared_address];
-            double2 V = sh[in_shared_address + 32] * root;
-            sh[in_shared_address] = U + V;
-            sh[in_shared_address + 32] = U - V;
-        }
-
-        GPUFFTWarpSync();
-        // Warp-local stages (stride 16..1): register-based with warp shuffle.
-        {
-            int t_2 = 4;
-            int in_shared_address = ((tid >> 4) << 4) + tid;
-
             double2 reg_u = sh[in_shared_address];
-            double2 reg_v = sh[in_shared_address + 16];
+            double2 reg_v = sh[in_shared_address + 32];
+            {
+                double2 root = __ldg(&root_table[tid >> 5]);
+                double2 Vw = reg_v * root;
+                reg_v = reg_u - Vw;
+                reg_u = reg_u + Vw;
+            }
 
+            const bool is_upper16 = (tid & 16) != 0;
+            const double2 peer_u = shfl_xor_d2(reg_u, 16);
+            const double2 peer_v = shfl_xor_d2(reg_v, 16);
+            reg_u = is_upper16 ? peer_v : reg_u;
+            reg_v = is_upper16 ? reg_v : peer_u;
+
+            int t_2 = 4;
             // Stride 16: butterfly pair already in registers
             {
                 double2 root = __ldg(&root_table[tid >> t_2]);
@@ -2630,6 +3096,99 @@ __device__ __forceinline__ void GPUFFTForward512(
         }
     }
     __syncthreads();
+}
+
+/**
+ * Register-handoff forward GPU-FFT for N/2=512 complex elements (256 threads).
+ * Caller has already applied Stage 0 (stride 256) during fold+twist and synced.
+ * Executes fused Radix-4 Stages 1+2 (strides 128+64) + register Stages 3..8
+ * (strides 32..1) and returns (FFT[2*tid], FFT[2*tid+1]) directly in registers
+ * without writing back to shared memory.
+ */
+__device__ __forceinline__ void GPUFFTForward512ToRegs(
+    double2* sh, const double2* __restrict__ root_table, int tid,
+    double2& reg_u, double2& reg_v)
+{
+    // Fused Radix-4 Stages 1+2 (strides 128+64, CT DIT): 128 threads active.
+    if (tid < 128) {
+        const int group = tid >> 6;  // 0 or 1 (warp-uniform)
+        const int local = tid & 63;
+        const int base = group * 256 + local;
+        const double2 a = sh[base];
+        const double2 b = sh[base + 64];
+        const double2 c = sh[base + 128];
+        const double2 d = sh[base + 192];
+        if (group == 0) {
+            const double2 a1 = a + c;
+            const double2 c1 = a - c;
+            const double2 b1 = b + d;
+            const double2 d1 = b - d;
+            const double2 d1w = complex_mul_i(d1);
+            sh[base] = a1 + b1;
+            sh[base + 64] = a1 - b1;
+            sh[base + 128] = c1 + d1w;
+            sh[base + 192] = c1 - d1w;
+        }
+        else {
+            constexpr double kSqrt1_2 = 0.70710678118654752440084436210485;
+            const double2 cw = complex_mul_i(c);
+            const double2 dw = complex_mul_i(d);
+            const double2 a1 = a + cw;
+            const double2 c1 = a - cw;
+            const double2 b1 = b + dw;
+            const double2 d1 = b - dw;
+            // root_table[2] = (s, s), root_table[3] = (-s, s), s = sqrt(2)/2
+            const double2 b1w = {__dmul_rn(__dsub_rn(b1.x, b1.y), kSqrt1_2),
+                                 __dmul_rn(__dadd_rn(b1.x, b1.y), kSqrt1_2)};
+            const double2 d1w = {__dmul_rn(__dsub_rn(-d1.x, d1.y), kSqrt1_2),
+                                 __dmul_rn(__dsub_rn(d1.x, d1.y), kSqrt1_2)};
+            sh[base] = a1 + b1w;
+            sh[base + 64] = a1 - b1w;
+            sh[base + 128] = c1 + d1w;
+            sh[base + 192] = c1 - d1w;
+        }
+    }
+    __syncthreads();
+
+    // Stages 3..8 (strides 32..1) entirely in registers across all 256 threads.
+    const int addr32 = ((tid >> 5) << 5) + tid;
+    reg_u = sh[addr32];
+    reg_v = sh[addr32 + 32];
+    {
+        const double2 root = d_const_fft_forward_root_512[tid >> 5];
+        const double2 Vw = reg_v * root;
+        reg_v = reg_u - Vw;
+        reg_u = reg_u + Vw;
+    }
+    {
+        const bool upper = (tid & 16) != 0;
+        const double2 pu = shfl_xor_d2(reg_u, 16);
+        const double2 pv = shfl_xor_d2(reg_v, 16);
+        reg_u = upper ? pv : reg_u;
+        reg_v = upper ? reg_v : pu;
+    }
+    {
+        const double2 root = d_const_fft_forward_root_512[tid >> 4];
+        const double2 Vw = reg_v * root;
+        reg_v = reg_u - Vw;
+        reg_u = reg_u + Vw;
+    }
+    int t_2 = 4;
+#pragma unroll
+    for (int xor_mask = 8; xor_mask >= 1; xor_mask >>= 1) {
+        t_2 -= 1;
+        const bool is_upper = (tid & xor_mask) != 0;
+        const double2 to_send = is_upper ? reg_u : reg_v;
+        const double2 received = shfl_xor_d2(to_send, xor_mask);
+        if (is_upper)
+            reg_u = received;
+        else
+            reg_v = received;
+        const double2 root = __ldg(&root_table[tid >> t_2]);
+        const double2 Vw = reg_v * root;
+        reg_v = reg_u - Vw;
+        reg_u = reg_u + Vw;
+    }
 }
 
 /**
@@ -2689,22 +3248,24 @@ __device__ __forceinline__ void GPUFFTInverse512(
                 reg_u = sum;
             }
 
-            // Write back (stride-16 addressing for boundary stage)
-            int wb_addr = ((tid >> 4) << 4) + tid;
+            // Transition stride 16 -> stride 32 in registers via shfl_xor_d2(..., 16).
+            const bool is_upper16 = (tid & 16) != 0;
+            const double2 peer_u = shfl_xor_d2(reg_u, 16);
+            const double2 peer_v = shfl_xor_d2(reg_v, 16);
+            reg_u = is_upper16 ? peer_v : reg_u;
+            reg_v = is_upper16 ? reg_v : peer_u;
+
+            // Stage 5 (stride 32)
+            {
+                double2 root = __ldg(&root_table[tid >> 5]);
+                double2 sum = reg_u + reg_v;
+                reg_v = (reg_u - reg_v) * root;
+                reg_u = sum;
+            }
+            int wb_addr = ((tid >> 5) << 5) + tid;
             GPUFFTWarpSync();
             sh[wb_addr] = reg_u;
-            sh[wb_addr + 16] = reg_v;
-        }
-        GPUFFTWarpSync();
-
-        // Stage 5 (stride 32): reads data written by same-warp threads.
-        {
-            int in_shared_address = ((tid >> 5) << 5) + tid;
-            double2 root = __ldg(&root_table[tid >> 5]);
-            double2 u = sh[in_shared_address];
-            double2 v = sh[in_shared_address + 32];
-            sh[in_shared_address] = u + v;
-            sh[in_shared_address + 32] = (u - v) * root;
+            sh[wb_addr + 32] = reg_v;
         }
     }
     __syncthreads();
@@ -2742,6 +3303,101 @@ __device__ __forceinline__ void GPUFFTInverse512(
         sh[tid + 384] = t1 - t3;
     }
     __syncthreads();
+}
+
+/**
+ * Register-handoff inverse GPU-FFT for N/2=512 complex elements (256 threads).
+ * Accepts (accum[2*tid], accum[2*tid+1]) directly in registers, runs Stages 0..5
+ * in registers, Radix-4 Stages 6+7 (strides 64+128), and Stage 8 (stride 256),
+ * returning (out[tid], out[tid+256]) directly in registers for untwist+add.
+ */
+__device__ __forceinline__ void GPUFFTInverse512FromRegs(
+    double2* sh, const double2* __restrict__ root_table, int tid,
+    double2 reg_u, double2 reg_v, double2& out_lo, double2& out_hi)
+{
+    int t_2 = 0;
+    {
+        const double2 root = __ldg(&root_table[tid]);
+        const double2 sum = reg_u + reg_v;
+        reg_v = (reg_u - reg_v) * root;
+        reg_u = sum;
+    }
+#pragma unroll
+    for (int xor_mask = 1; xor_mask <= 8; xor_mask <<= 1) {
+        t_2 += 1;
+        const bool is_upper = (tid & xor_mask) != 0;
+        const double2 to_send = is_upper ? reg_u : reg_v;
+        const double2 received = shfl_xor_d2(to_send, xor_mask);
+        if (is_upper)
+            reg_u = received;
+        else
+            reg_v = received;
+        const double2 root = __ldg(&root_table[tid >> t_2]);
+        const double2 sum = reg_u + reg_v;
+        reg_v = (reg_u - reg_v) * root;
+        reg_u = sum;
+    }
+    {
+        const bool upper = (tid & 16) != 0;
+        const double2 pu = shfl_xor_d2(reg_u, 16);
+        const double2 pv = shfl_xor_d2(reg_v, 16);
+        reg_u = upper ? pv : reg_u;
+        reg_v = upper ? reg_v : pu;
+    }
+    {
+        const double2 root = d_const_fft_inverse_root_512[tid >> 5];
+        const double2 sum = reg_u + reg_v;
+        reg_v = (reg_u - reg_v) * root;
+        reg_u = sum;
+    }
+    const int addr32 = ((tid >> 5) << 5) + tid;
+    sh[addr32] = reg_u;
+    sh[addr32 + 32] = reg_v;
+    __syncthreads();
+
+    // Fused Radix-4 Stages 6+7 (strides 64+128, GS DIF): 128 threads active.
+    if (tid < 128) {
+        const int group = tid >> 6;
+        const int local = tid & 63;
+        const int base = group * 256 + local;
+        const double2 a = sh[base];
+        const double2 b = sh[base + 64];
+        const double2 c = sh[base + 128];
+        const double2 d = sh[base + 192];
+        if (group == 0) {
+            const double2 t0 = a + b;
+            const double2 t1 = a - b;
+            const double2 t2 = c + d;
+            const double2 t3 = complex_mul_minus_i(c - d);
+            sh[base] = t0 + t2;
+            sh[base + 128] = t0 - t2;
+            sh[base + 64] = t1 + t3;
+            sh[base + 192] = t1 - t3;
+        }
+        else {
+            constexpr double kSqrt1_2 = 0.70710678118654752440084436210485;
+            const double2 t0 = a + b;
+            const double2 ab = a - b;
+            const double2 t2 = c + d;
+            const double2 cd = c - d;
+            // inverse_root[2] = (s, -s), inverse_root[3] = (-s, -s)
+            const double2 t1 = {__dmul_rn(__dadd_rn(ab.x, ab.y), kSqrt1_2),
+                                __dmul_rn(__dsub_rn(ab.y, ab.x), kSqrt1_2)};
+            const double2 t3 = {__dmul_rn(__dsub_rn(cd.y, cd.x), kSqrt1_2),
+                                __dmul_rn(__dsub_rn(-cd.x, cd.y), kSqrt1_2)};
+            sh[base] = t0 + t2;
+            sh[base + 128] = complex_mul_minus_i(t0 - t2);
+            sh[base + 64] = t1 + t3;
+            sh[base + 192] = complex_mul_minus_i(t1 - t3);
+        }
+    }
+    __syncthreads();
+
+    // Stage 8 (stride 256, root = 1): all 256 threads, directly to registers.
+    const double2 a = sh[tid];
+    const double2 b = sh[tid + 256];
+    out_lo = a + b;
+    out_hi = a - b;
 }
 
 /**
@@ -3227,6 +3883,18 @@ constexpr uint32_t MEM4MUXGATE_DYN =
 // Number of threads for NTT (N/2 = 512 for N=1024)
 template <class P = TFHEpp::lvl1param>
 constexpr uint32_t NUM_THREAD4HOMGATE = P::n >> 1;
+
+template <class P = TFHEpp::lvl1param>
+constexpr bool USE_GPU_FFT_256_BLOCK_BINARY = false;
+
+template <class P = TFHEpp::lvl1param>
+constexpr uint32_t NUM_THREAD4BLOCKBINARY_GATE = NUM_THREAD4HOMGATE<P>;
+
+template <class P = TFHEpp::lvl1param>
+constexpr uint32_t MEM4HOMGATE_BINARY = MEM4HOMGATE<P, false, USE_PAIRED_NTT64<P>>;
+
+template <class P = TFHEpp::lvl1param>
+constexpr uint32_t MEM4HOMGATE_BINARY_DYN = MEM4HOMGATE_DYN<P, false, USE_PAIRED_NTT64<P>>;
 
 #endif  // USE_FFT
 

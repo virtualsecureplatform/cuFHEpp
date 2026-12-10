@@ -49,10 +49,13 @@ bool CheckBatchGraph(cudaGraph_t graph, uint32_t count, unsigned threads,
     if (params.blockDim.x != threads || params.blockDim.y != 1 ||
         params.blockDim.z != 1 || params.gridDim.y != 1 || params.gridDim.z != 1)
         return false;
-    if (size == 1) return params.gridDim.x == count;
+    if (size == 1)
+        return params.gridDim.x == count || params.gridDim.x == (count + 1) / 2;
     if (!allocation || !release || params.gridDim.x % count != 0) return false;
     const auto groups = params.gridDim.x / count;
-    if (groups != 2 && groups != 3 && groups != 5 && groups != 9) return false;
+    if (groups != 2 && groups != 3 && groups != 4 && groups != 5 &&
+        groups != 8 && groups != 9)
+        return false;
     cudaKernelNodeAttrValue cooperative{};
     Check(cudaGraphKernelNodeGetAttribute(kernel, cudaKernelNodeAttributeCooperative,
                                           &cooperative));
@@ -145,13 +148,24 @@ bool Test(const TFHEpp::SecretKey& sk, uint32_t count)
     defined(USE_CUDA_PAIRED_NTT) && defined(USE_CUDA_WARP_TRANSFORM64)
     cudaDeviceProp prop{};
     Check(cudaGetDeviceProperties(&prop, 0));
-    allow_cooperative = std::is_same_v<BR, TFHEpp::lvl02param> &&
+    allow_cooperative = (std::is_same_v<BR, TFHEpp::lvl02param> ||
+                         std::is_same_v<BR, TFHEpp::lvl01param>) &&
                         prop.major == 8 && prop.minor == 0 && prop.cooperativeLaunch;
+#endif
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    cudaDeviceProp fft_prop{};
+    Check(cudaGetDeviceProperties(&fft_prop, 0));
+    allow_cooperative |=
+        cufhe::USE_GPU_FFT_256_BLOCK_BINARY<typename BR::targetP> &&
+        fft_prop.major == 8 && (fft_prop.minor == 0 || fft_prop.minor == 9) &&
+        fft_prop.cooperativeLaunch;
 #endif
 #if defined(USE_HIP_COOPERATIVE_BATCH)
     allow_cooperative = std::is_same_v<BR, TFHEpp::lvl02param>;
 #endif
-    passed &= CheckBatchGraph(graph, count, BR::targetP::n / 2, allow_cooperative);
+    passed &= CheckBatchGraph(graph, count,
+                              cufhe::NUM_THREAD4BLOCKBINARY_GATE<typename BR::targetP>,
+                              allow_cooperative);
     Check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     Check(cudaGraphLaunch(exec, stream));
 #else
@@ -217,8 +231,9 @@ bool Test(const TFHEpp::SecretKey& sk, uint32_t count)
         Check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
         batch(target, stride, da, sa, db, sb, count, stream, 0);
         Check(cudaStreamEndCapture(stream, &alias_graph));
-        passed &= CheckBatchGraph(alias_graph, count, BR::targetP::n / 2,
-                                   allow_cooperative);
+        passed &= CheckBatchGraph(alias_graph, count,
+                                  cufhe::NUM_THREAD4BLOCKBINARY_GATE<typename BR::targetP>,
+                                  allow_cooperative);
         Check(cudaGraphInstantiate(&alias_exec, alias_graph, nullptr, nullptr,
                                    0));
 #endif

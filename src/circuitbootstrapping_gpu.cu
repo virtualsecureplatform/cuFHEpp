@@ -157,6 +157,49 @@ constexpr size_t TRGSWElements()
     return static_cast<size_t>(TRGSWRows<P>()) * TRLWEElements<P>();
 }
 
+template <class P>
+constexpr bool USE_GPU_FFT_256_CB =
+#if defined(USE_GPU_FFT) && !defined(CUFHE_USE_HIP)
+    P::n == 1024;
+#else
+    false;
+#endif
+
+template <class P>
+constexpr uint32_t NUM_THREAD4CB_EP =
+    USE_GPU_FFT_256_CB<P> ? (P::n >> 2) : NUM_THREAD4HOMGATE<P>;
+
+template <class P>
+constexpr size_t MEM4CB_EP =
+    USE_GPU_FFT_256_CB<P> ? ((P::n / 2) * sizeof(double2))
+                          : size_t(MEM4EXTERNALPRODUCT<P>);
+
+template <class brP>
+constexpr bool USE_CB_BLOCK_BINARY =
+#ifdef USE_BLOCK_BINARY
+    HasBlockBinaryDomain<typename brP::domainP>::value;
+#else
+    false;
+#endif
+
+template <class brP>
+constexpr uint32_t NUM_THREAD4CB_BR =
+    USE_CB_BLOCK_BINARY<brP>
+        ? NUM_THREAD4BLOCKBINARY_GATE<typename brP::targetP>
+        : NUM_THREAD4HOMGATE<typename brP::targetP>;
+
+template <class brP>
+constexpr size_t MEM4CB_BR_WORK =
+    USE_CB_BLOCK_BINARY<brP>
+        ? size_t(MEM4HOMGATE_BINARY<typename brP::targetP>)
+        : size_t(MEM4HOMGATE<typename brP::targetP>);
+
+template <class brP>
+constexpr size_t MEM4CB_BR_DYN =
+    MEM4CB_BR_WORK<brP> +
+    static_cast<size_t>(brP::targetP::k + 1) * brP::targetP::n *
+        sizeof(typename brP::targetP::T);
+
 template <class P, bool IsNonce>
 __device__ constexpr typename P::T ExternalProductOffset()
 {
@@ -232,7 +275,16 @@ __global__ void __TRGSWPolynomialToFFT__(NTTValueFor<P::n, sizeof(typename P::T)
 #endif
     }
 
-    if (tid < half_n) out[out_index + tid] = sh_fft[tid];
+    if constexpr (USE_GPU_FFT_256_CB<P>) {
+        constexpr uint32_t quarter_n = half_n >> 1;
+        if (tid < quarter_n) {
+            out[out_index + tid] = sh_fft[2 * tid];
+            out[out_index + quarter_n + tid] = sh_fft[2 * tid + 1];
+        }
+    }
+    else {
+        if (tid < half_n) out[out_index + tid] = sh_fft[tid];
+    }
 }
 #else
 template <class P>
@@ -335,22 +387,20 @@ __device__ inline uint32_t CBModSwitch(const typename brP::domainP::T value)
 
 template <class brP, uint32_t num_out>
 __global__ __launch_bounds__(
-    NUM_THREAD4HOMGATE<
-        typename brP::
-            targetP>) void __BlindRotateCBKernel__(typename brP::targetP::
-                                                       T* const out,
-                                                   const typename brP::domainP::
-                                                       T* const in,
-                                                   const NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const
-                                                       bk,
+    NUM_THREAD4CB_BR<brP>,
+    MIN_BLOCKS4HOMGATE<typename brP::targetP>)
+void __BlindRotateCBKernel__(typename brP::targetP::T* const out,
+                             const typename brP::domainP::T* const in,
+                             const NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const
+                                 bk,
 #ifdef USE_KEY_BUNDLE
-                                                   const NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const
-                                                       one_trgsw_ntt,
-                                                   const NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const
-                                                       xai_ntt,
+                             const NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const
+                                 one_trgsw_ntt,
+                             const NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const
+                                 xai_ntt,
 #endif
-                                                   const CuNTTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>
-                                                       ntt)
+                             const CuNTTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>
+                                 ntt)
 {
     using targetP = typename brP::targetP;
     const uint32_t tid = ThisThreadRankInBlock();
@@ -367,7 +417,7 @@ __global__ __launch_bounds__(
     constexpr uint32_t input_count = brP::domainP::k * brP::domainP::n;
     using DomainT = typename brP::domainP::T;
     using SignedDomainT = std::make_signed_t<typename brP::domainP::T>;
-    __shared__ DomainT residual[NUM_THREAD4HOMGATE<targetP>];
+    __shared__ DomainT residual[NUM_THREAD4CB_BR<brP>];
 
     DomainT local_residual = 0;
     for (uint32_t i = tid; i < input_count; i += bdim) {
@@ -383,6 +433,12 @@ __global__ __launch_bounds__(
         __syncthreads();
     }
 
+    extern __shared__ __align__(16) unsigned char dynamic_shared[];
+    auto* const sh_acc_ntt =
+        reinterpret_cast<NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>*>(dynamic_shared);
+    typename targetP::T* const trlwe =
+        reinterpret_cast<typename targetP::T*>(dynamic_shared + MEM4CB_BR_WORK<brP>);
+
     const typename brP::domainP::T corrected_b =
         static_cast<typename brP::domainP::T>(
             in[brP::domainP::k * brP::domainP::n] -
@@ -391,46 +447,28 @@ __global__ __launch_bounds__(
     for (uint32_t i = tid; i < total; i += bdim) {
         const uint32_t k_idx = i >> targetP::nbit;
         const uint32_t n = i & (N - 1);
-        out[i] = k_idx == targetP::k
-                     ? RotatedCBTestVectorValue<targetP, num_out>(n, bbar)
-                     : 0;
+        trlwe[i] = k_idx == targetP::k
+                       ? RotatedCBTestVectorValue<targetP, num_out>(n, bbar)
+                       : 0;
     }
     __syncthreads();
 
-    extern __shared__ unsigned char dynamic_shared[];
-    auto* const sh_acc_ntt =
-        reinterpret_cast<NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>*>(dynamic_shared);
-
 #ifdef USE_BLOCK_BINARY
     if constexpr (HasBlockBinaryDomain<typename brP::domainP>::value) {
-        if constexpr (sizeof(typename targetP::T) == 8) {
-#ifdef USE_FFT
-            constexpr size_t trgsw_size = BootstrappingTRGSWRows<targetP> *
-                                          (targetP::k + 1) * (targetP::n / 2);
-#else
-            constexpr size_t trgsw_size =
-                BootstrappingTRGSWRows<targetP> * (targetP::k + 1) * targetP::n;
-#endif
-            for (uint32_t i = 0; i < input_count; i++) {
-                const uint32_t abar =
-                    CBModSwitch<brP, num_out>(in[i] + roundoffset);
-                if (abar != 0)
-                    Accumulate<brP>(out, sh_acc_ntt, abar,
-                                    bk + static_cast<size_t>(i) * trgsw_size,
-                                    ntt);
-            }
-        }
-        else {
-            constexpr uint32_t blocks = input_count / brP::domainP::ell;
-            for (uint32_t block = 0; block < blocks; block++) {
-                uint32_t bara[brP::domainP::ell];
+        constexpr uint32_t blocks = input_count / brP::domainP::ell;
+        for (uint32_t block = 0; block < blocks; block++) {
+            uint32_t bara[brP::domainP::ell];
 #pragma unroll
-                for (uint32_t offset = 0; offset < brP::domainP::ell; offset++)
-                    bara[offset] = CBModSwitch<brP, num_out>(
-                        in[block * brP::domainP::ell + offset] + roundoffset);
-                AccumulateBlockBinary<brP>(out, sh_acc_ntt, block, bara, bk,
-                                           ntt);
-            }
+            for (uint32_t offset = 0; offset < brP::domainP::ell; offset++)
+                bara[offset] = CBModSwitch<brP, num_out>(
+                    in[block * brP::domainP::ell + offset] + roundoffset);
+#ifdef USE_FFT
+            AccumulateBlockBinary<brP, USE_GPU_FFT_256_BLOCK_BINARY<targetP>>(
+                trlwe, sh_acc_ntt, block, bara, bk, ntt);
+#else
+            AccumulateBlockBinary<brP, false, USE_PAIRED_NTT64<targetP>, true, 2>(
+                trlwe, sh_acc_ntt, block, bara, bk, ntt);
+#endif
         }
     }
     else {
@@ -445,7 +483,7 @@ __global__ __launch_bounds__(
             const uint32_t abar =
                 CBModSwitch<brP, num_out>(in[i] + roundoffset);
             if (abar != 0)
-                Accumulate<brP>(out, sh_acc_ntt, abar, bk + i * trgsw_size,
+                Accumulate<brP>(trlwe, sh_acc_ntt, abar, bk + i * trgsw_size,
                                 ntt);
         }
     }
@@ -469,7 +507,7 @@ __global__ __launch_bounds__(
             bk + (i * 3 + 1) * trgsw_size;
         const NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const bk2 =
             bk + (i * 3 + 2) * trgsw_size;
-        AccumulateKeyBundle<brP>(out, sh_acc_ntt, bara0, bara1, bk0, bk1, bk2,
+        AccumulateKeyBundle<brP>(trlwe, sh_acc_ntt, bara0, bara1, bk0, bk1, bk2,
                                  one_trgsw_ntt, xai_ntt, ntt);
     }
 #else
@@ -483,39 +521,34 @@ __global__ __launch_bounds__(
     for (uint32_t i = 0; i < brP::domainP::k * brP::domainP::n; i++) {
         const uint32_t abar = CBModSwitch<brP, num_out>(in[i] + roundoffset);
         if (abar == 0) continue;
-        Accumulate<brP>(out, sh_acc_ntt, abar, bk + i * trgsw_size, ntt);
+        Accumulate<brP>(trlwe, sh_acc_ntt, abar, bk + i * trgsw_size, ntt);
     }
 #endif
+
+    for (uint32_t i = tid; i < total; i += bdim) out[i] = trlwe[i];
 }
 
 template <class brP, uint32_t num_out>
 __global__ __launch_bounds__(
-    NUM_THREAD4HOMGATE<
-        typename brP::
-            targetP>) void __BlindRotateCBBatchKernel__(typename brP::targetP::
-                                                            T* const out,
-                                                        const size_t out_stride,
-                                                        const typename brP::
-                                                            domainP::T* const
-                                                                in,
-                                                        const size_t in_stride,
-                                                        const NTTValueFor<
-                                                            brP::targetP::
-                                                                n, sizeof(typename brP::targetP::T) * 8>* const bk,
+    NUM_THREAD4CB_BR<brP>,
+    MIN_BLOCKS4HOMGATE<typename brP::targetP>)
+void __BlindRotateCBBatchKernel__(typename brP::targetP::T* const out,
+                                  const size_t out_stride,
+                                  const typename brP::domainP::T* const in,
+                                  const size_t in_stride,
+                                  const NTTValueFor<
+                                      brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const bk,
 #ifdef USE_KEY_BUNDLE
-                                                        const NTTValueFor<
-                                                            brP::targetP::
-                                                                n, sizeof(typename brP::targetP::T) * 8>* const
-                                                            one_trgsw_ntt,
-                                                        const NTTValueFor<
-                                                            brP::targetP::
-                                                                n, sizeof(typename brP::targetP::T) * 8>* const
-                                                            xai_ntt,
+                                  const NTTValueFor<
+                                      brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const
+                                      one_trgsw_ntt,
+                                  const NTTValueFor<
+                                      brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const
+                                      xai_ntt,
 #endif
-                                                        const CuNTTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>
-                                                            ntt,
-                                                        const size_t
-                                                            batch_count)
+                                  const CuNTTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>
+                                      ntt,
+                                  const size_t batch_count)
 {
     using targetP = typename brP::targetP;
     const size_t batch = blockIdx.x;
@@ -537,7 +570,7 @@ __global__ __launch_bounds__(
     constexpr uint32_t input_count = brP::domainP::k * brP::domainP::n;
     using DomainT = typename brP::domainP::T;
     using SignedDomainT = std::make_signed_t<typename brP::domainP::T>;
-    __shared__ DomainT residual[NUM_THREAD4HOMGATE<targetP>];
+    __shared__ DomainT residual[NUM_THREAD4CB_BR<brP>];
 
     DomainT local_residual = 0;
     for (uint32_t i = tid; i < input_count; i += bdim) {
@@ -554,6 +587,12 @@ __global__ __launch_bounds__(
         __syncthreads();
     }
 
+    extern __shared__ __align__(16) unsigned char dynamic_shared[];
+    auto* const sh_acc_ntt =
+        reinterpret_cast<NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>*>(dynamic_shared);
+    typename targetP::T* const trlwe =
+        reinterpret_cast<typename targetP::T*>(dynamic_shared + MEM4CB_BR_WORK<brP>);
+
     const typename brP::domainP::T corrected_b =
         static_cast<typename brP::domainP::T>(
             batch_in[brP::domainP::k * brP::domainP::n] -
@@ -562,47 +601,29 @@ __global__ __launch_bounds__(
     for (uint32_t i = tid; i < total; i += bdim) {
         const uint32_t k_idx = i >> targetP::nbit;
         const uint32_t n = i & (N - 1);
-        batch_out[i] = k_idx == targetP::k
-                           ? RotatedCBTestVectorValue<targetP, num_out>(n, bbar)
-                           : 0;
+        trlwe[i] = k_idx == targetP::k
+                       ? RotatedCBTestVectorValue<targetP, num_out>(n, bbar)
+                       : 0;
     }
     __syncthreads();
 
-    extern __shared__ unsigned char dynamic_shared[];
-    auto* const sh_acc_ntt =
-        reinterpret_cast<NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>*>(dynamic_shared);
-
 #ifdef USE_BLOCK_BINARY
     if constexpr (HasBlockBinaryDomain<typename brP::domainP>::value) {
-        if constexpr (sizeof(typename targetP::T) == 8) {
-#ifdef USE_FFT
-            constexpr size_t trgsw_size = BootstrappingTRGSWRows<targetP> *
-                                          (targetP::k + 1) * (targetP::n / 2);
-#else
-            constexpr size_t trgsw_size =
-                BootstrappingTRGSWRows<targetP> * (targetP::k + 1) * targetP::n;
-#endif
-            for (uint32_t i = 0; i < input_count; i++) {
-                const uint32_t abar =
-                    CBModSwitch<brP, num_out>(batch_in[i] + roundoffset);
-                if (abar != 0)
-                    Accumulate<brP>(batch_out, sh_acc_ntt, abar,
-                                    bk + static_cast<size_t>(i) * trgsw_size,
-                                    ntt);
-            }
-        }
-        else {
-            constexpr uint32_t blocks = input_count / brP::domainP::ell;
-            for (uint32_t block = 0; block < blocks; block++) {
-                uint32_t bara[brP::domainP::ell];
+        constexpr uint32_t blocks = input_count / brP::domainP::ell;
+        for (uint32_t block = 0; block < blocks; block++) {
+            uint32_t bara[brP::domainP::ell];
 #pragma unroll
-                for (uint32_t offset = 0; offset < brP::domainP::ell; offset++)
-                    bara[offset] = CBModSwitch<brP, num_out>(
-                        batch_in[block * brP::domainP::ell + offset] +
-                        roundoffset);
-                AccumulateBlockBinary<brP>(batch_out, sh_acc_ntt, block, bara,
-                                           bk, ntt);
-            }
+            for (uint32_t offset = 0; offset < brP::domainP::ell; offset++)
+                bara[offset] = CBModSwitch<brP, num_out>(
+                    batch_in[block * brP::domainP::ell + offset] +
+                    roundoffset);
+#ifdef USE_FFT
+            AccumulateBlockBinary<brP, USE_GPU_FFT_256_BLOCK_BINARY<targetP>>(
+                trlwe, sh_acc_ntt, block, bara, bk, ntt);
+#else
+            AccumulateBlockBinary<brP, false, USE_PAIRED_NTT64<targetP>, true, 2>(
+                trlwe, sh_acc_ntt, block, bara, bk, ntt);
+#endif
         }
     }
     else {
@@ -617,7 +638,7 @@ __global__ __launch_bounds__(
             const uint32_t abar =
                 CBModSwitch<brP, num_out>(batch_in[i] + roundoffset);
             if (abar != 0)
-                Accumulate<brP>(batch_out, sh_acc_ntt, abar,
+                Accumulate<brP>(trlwe, sh_acc_ntt, abar,
                                 bk + i * trgsw_size, ntt);
         }
     }
@@ -641,7 +662,7 @@ __global__ __launch_bounds__(
             bk + (i * 3 + 1) * trgsw_size;
         const NTTValueFor<brP::targetP::n, sizeof(typename brP::targetP::T) * 8>* const bk2 =
             bk + (i * 3 + 2) * trgsw_size;
-        AccumulateKeyBundle<brP>(batch_out, sh_acc_ntt, bara0, bara1, bk0, bk1,
+        AccumulateKeyBundle<brP>(trlwe, sh_acc_ntt, bara0, bara1, bk0, bk1,
                                  bk2, one_trgsw_ntt, xai_ntt, ntt);
     }
 #else
@@ -656,9 +677,11 @@ __global__ __launch_bounds__(
         const uint32_t abar =
             CBModSwitch<brP, num_out>(batch_in[i] + roundoffset);
         if (abar == 0) continue;
-        Accumulate<brP>(batch_out, sh_acc_ntt, abar, bk + i * trgsw_size, ntt);
+        Accumulate<brP>(trlwe, sh_acc_ntt, abar, bk + i * trgsw_size, ntt);
     }
 #endif
+
+    for (uint32_t i = tid; i < total; i += bdim) batch_out[i] = trlwe[i];
 }
 
 template <class P, uint32_t num_out>
@@ -787,6 +810,108 @@ __device__ inline void ExternalProductTRLWE_TRGSWFFT(
     const uint32_t tid = ThisThreadRankInBlock();
     constexpr uint32_t N = P::n;
     constexpr uint32_t half_n = N / 2;
+
+    if constexpr (USE_GPU_FFT_256_CB<P>) {
+        using T = typename P::T;
+        constexpr uint32_t quarter_n = half_n >> 1;
+        double2* const sh_fft = sh_acc_ntt;
+        double2 acc_u[P::k + 1];
+        double2 acc_v[P::k + 1];
+#pragma unroll
+        for (uint32_t out_k = 0; out_k <= P::k; ++out_k) {
+            acc_u[out_k] = {0.0, 0.0};
+            acc_v[out_k] = {0.0, 0.0};
+        }
+        const double2 tw_lo = __ldg(&ntt.twist_[tid]);
+        const double2 tw_hi = __ldg(&ntt.twist_[tid + quarter_n]);
+
+        for (uint32_t part = 0; part <= P::k; ++part) {
+            const bool nonce = part < P::k;
+            const uint32_t levels = nonce ? P::lₐ : P::l;
+            const uint32_t bgbit = nonce ? P::Bgₐbit : P::Bgbit;
+            const T offset = nonce ? ExternalProductOffset<P, true>()
+                                   : ExternalProductOffset<P, false>();
+            const int remaining_bits =
+                std::numeric_limits<T>::digits - levels * bgbit;
+            const T roundoffset =
+                remaining_bits > 0 ? (static_cast<T>(1) << (remaining_bits - 1))
+                                   : static_cast<T>(0);
+            const T total_offset = offset + roundoffset;
+            const T decomp_mask = (static_cast<T>(1) << bgbit) - 1;
+            const T decomp_half = static_cast<T>(1) << (bgbit - 1);
+
+            const T t0 = __ldg(&in[part * N + tid]) + total_offset;
+            const T t1 = __ldg(&in[part * N + tid + half_n]) + total_offset;
+            const T t2 = __ldg(&in[part * N + tid + quarter_n]) + total_offset;
+            const T t3 =
+                __ldg(&in[part * N + tid + quarter_n + half_n]) + total_offset;
+
+            for (uint32_t digit = 0; digit < levels; ++digit) {
+                const uint32_t shift =
+                    std::numeric_limits<T>::digits - (digit + 1) * bgbit;
+                const int32_t d0 =
+                    static_cast<int32_t>(((t0 >> shift) & decomp_mask) -
+                                         decomp_half);
+                const int32_t d1 =
+                    static_cast<int32_t>(((t1 >> shift) & decomp_mask) -
+                                         decomp_half);
+                const int32_t d2 =
+                    static_cast<int32_t>(((t2 >> shift) & decomp_mask) -
+                                         decomp_half);
+                const int32_t d3 =
+                    static_cast<int32_t>(((t3 >> shift) & decomp_mask) -
+                                         decomp_half);
+                const double2 tw0 =
+                    double2{static_cast<double>(d0), static_cast<double>(d1)} *
+                    tw_lo;
+                const double2 tw1 =
+                    double2{static_cast<double>(d2), static_cast<double>(d3)} *
+                    tw_hi;
+                sh_fft[tid] = tw0 + tw1;
+                sh_fft[tid + quarter_n] = tw0 - tw1;
+                __syncthreads();
+
+                double2 reg_u, reg_v;
+                GPUFFTForward512ToRegs(sh_fft, ntt.forward_root_, tid, reg_u,
+                                       reg_v);
+
+                const uint32_t row =
+                    nonce ? part * P::lₐ + digit : P::k * P::lₐ + digit;
+#pragma unroll
+                for (uint32_t out_k = 0; out_k <= P::k; ++out_k) {
+                    const size_t key_base =
+                        (static_cast<size_t>(row) * (P::k + 1) + out_k) *
+                            half_n +
+                        tid;
+                    complex_madd(acc_u[out_k], reg_u,
+                                 __ldg(&trgswfft[key_base]));
+                    complex_madd(acc_v[out_k], reg_v,
+                                 __ldg(&trgswfft[key_base + quarter_n]));
+                }
+                __syncthreads();
+            }
+        }
+
+        const double2 utw_lo = __ldg(&ntt.untwist_[tid]);
+        const double2 utw_hi = __ldg(&ntt.untwist_[tid + quarter_n]);
+#pragma unroll
+        for (uint32_t k_idx = 0; k_idx <= P::k; ++k_idx) {
+            double2 out_lo, out_hi;
+            GPUFFTInverse512FromRegs(sh_fft, ntt.inverse_root_, tid,
+                                     acc_u[k_idx], acc_v[k_idx], out_lo,
+                                     out_hi);
+            const double2 val_lo = out_lo * utw_lo;
+            const double2 val_hi = out_hi * utw_hi;
+            out[k_idx * N + tid] = CBTorusFromDouble<P>(val_lo.x);
+            out[k_idx * N + tid + half_n] = CBTorusFromDouble<P>(val_lo.y);
+            out[k_idx * N + tid + quarter_n] = CBTorusFromDouble<P>(val_hi.x);
+            out[k_idx * N + tid + quarter_n + half_n] =
+                CBTorusFromDouble<P>(val_hi.y);
+            __syncthreads();
+        }
+        return;
+    }
+
     constexpr uint32_t num_threads = N / 2;
 #ifdef USE_GPU_FFT
     constexpr uint32_t fft_threads = half_n >> 1;
@@ -959,7 +1084,12 @@ __device__ inline void ExternalProductTRLWE_TRGSWNTT(
             __syncthreads();
 
             if (tid < num_threads) {
-                SmallForwardNTT<P::nbit, sizeof(typename P::T) * 8>(sh_work, ntt.forward_root_, tid);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP)
+                constexpr int NativeAdd = (sizeof(typename P::T) == 8) ? 2 : 0;
+#else
+                constexpr int NativeAdd = 0;
+#endif
+                SmallForwardNTT<P::nbit, sizeof(typename P::T) * 8, false, NativeAdd>(sh_work, ntt.forward_root_, tid);
             }
             else {
                 for (int s = 0; s < SmallForwardNTTSyncCount<N>(); s++)
@@ -991,7 +1121,12 @@ __device__ inline void ExternalProductTRLWE_TRGSWNTT(
     for (uint32_t k_idx = 0; k_idx <= P::k; k_idx++) {
         NTTValueFor<P::n, sizeof(typename P::T) * 8>* const sh_inv = &sh_accum[k_idx * N];
         if (tid < num_threads) {
-            SmallInverseNTT<P::nbit, sizeof(typename P::T) * 8>(sh_inv, ntt.inverse_root_, ntt.n_inverse_,
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP)
+            constexpr int NativeAdd = (sizeof(typename P::T) == 8) ? 2 : 0;
+#else
+            constexpr int NativeAdd = 0;
+#endif
+            SmallInverseNTT<P::nbit, sizeof(typename P::T) * 8, NativeAdd>(sh_inv, ntt.inverse_root_, ntt.n_inverse_,
                                      tid);
         }
         else {
@@ -1013,11 +1148,11 @@ __device__ inline void ExternalProductTRLWE_TRGSWNTT(
 
 template <class P>
 __global__
-__launch_bounds__(NUM_THREAD4HOMGATE<P>) void __CBExternalProductKernel__(
+__launch_bounds__(NUM_THREAD4CB_EP<P>, 2) void __CBExternalProductKernel__(
     typename P::T* const out, const typename P::T* const in,
     const NTTValueFor<P::n, sizeof(typename P::T) * 8>* const cbsk, const CuNTTHandler<P::n, sizeof(typename P::T) * 8> ntt)
 {
-    extern __shared__ unsigned char dynamic_shared[];
+    extern __shared__ __align__(16) unsigned char dynamic_shared[];
     auto* const sh_acc_ntt =
         reinterpret_cast<NTTValueFor<P::n, sizeof(typename P::T) * 8>*>(dynamic_shared);
 #if defined(USE_FFT)
@@ -1029,7 +1164,7 @@ __launch_bounds__(NUM_THREAD4HOMGATE<P>) void __CBExternalProductKernel__(
 
 template <class P, uint32_t num_out, uint32_t target_l_a>
 __global__
-__launch_bounds__(NUM_THREAD4HOMGATE<P>) void __CBExternalProductBatchKernel__(
+__launch_bounds__(NUM_THREAD4CB_EP<P>, 2) void __CBExternalProductBatchKernel__(
     typename P::T* const trgsw, const size_t trgsw_stride,
     const NTTValueFor<P::n, sizeof(typename P::T) * 8>* const cbsk, const CuNTTHandler<P::n, sizeof(typename P::T) * 8> ntt,
     const size_t batch_count)
@@ -1045,7 +1180,7 @@ __launch_bounds__(NUM_THREAD4HOMGATE<P>) void __CBExternalProductBatchKernel__(
     const uint32_t i = row % num_out;
     typename P::T* const batch_trgsw = trgsw + batch * trgsw_stride;
 
-    extern __shared__ unsigned char dynamic_shared[];
+    extern __shared__ __align__(16) unsigned char dynamic_shared[];
     auto* const sh_acc_ntt =
         reinterpret_cast<NTTValueFor<P::n, sizeof(typename P::T) * 8>*>(dynamic_shared);
 #if defined(USE_FFT)
@@ -1063,8 +1198,7 @@ __launch_bounds__(NUM_THREAD4HOMGATE<P>) void __CBExternalProductBatchKernel__(
 
 template <class P, uint32_t target_l_a>
 __global__ __launch_bounds__(
-    NUM_THREAD4HOMGATE<
-        P>) void __CBExternalProductFromSourceBatchKernel__(typename P::T* const
+    NUM_THREAD4CB_EP<P>, 2) void __CBExternalProductFromSourceBatchKernel__(typename P::T* const
                                                                 trgsw,
                                                             const size_t
                                                                 trgsw_stride,
@@ -1216,15 +1350,24 @@ void AnnihilateCircuitBootstrappingWithWorkspace(
     constexpr uint32_t num_out = CircuitBootstrapLUTCount<targetP>;
     constexpr size_t trlwe_elems = TRLWEElements<targetP>();
 
-    static bool blindrotate_attribute_set = false;
-    if (!blindrotate_attribute_set) {
+    static bool blindrotate_attribute_set[16] = {};
+    if (gpuNum < 0 || gpuNum >= 16 || !blindrotate_attribute_set[gpuNum]) {
         CuSafeCall(cudaFuncSetAttribute(
             __BlindRotateCBKernel__<brP, num_out>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, MEM4HOMGATE<targetP>));
-        blindrotate_attribute_set = true;
+            cudaFuncAttributeMaxDynamicSharedMemorySize, MEM4CB_BR_DYN<brP>));
+#if !defined(CUFHE_USE_HIP)
+        const int carveout = MEM4CB_BR_DYN<brP> > 49152 ? 70
+                           : MEM4CB_BR_DYN<brP> >= 24576 ? 55
+                                                         : 35;
+        cudaFuncSetAttribute(
+            __BlindRotateCBKernel__<brP, num_out>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, carveout);
+#endif
+        if (gpuNum >= 0 && gpuNum < 16)
+            blindrotate_attribute_set[gpuNum] = true;
     }
     __BlindRotateCBKernel__<brP, num_out>
-        <<<1, NUM_THREAD4HOMGATE<targetP>, MEM4HOMGATE<targetP>, st>>>(
+        <<<1, NUM_THREAD4CB_BR<brP>, MEM4CB_BR_DYN<brP>, st>>>(
             acc, in, BootstrappingKeyStorage<brP>(gpuNum),
 #ifdef USE_KEY_BUNDLE
             OneTRGSWStorage<targetP>(gpuNum), XaiStorage<targetP>(gpuNum),
@@ -1238,15 +1381,17 @@ void AnnihilateCircuitBootstrappingWithWorkspace(
     constexpr size_t cbsk_one_key_elems = TRGSWFFTElements<ahP>();
     const NTTValueFor<ahP::n, sizeof(typename ahP::T) * 8>* const cbsk =
         CBswitchingKeyStorage<ahP>()[gpuNum];
-    static bool external_product_attribute_set = false;
-    if (!external_product_attribute_set) {
-        CuSafeCall(cudaFuncSetAttribute(
-            __CBExternalProductKernel__<ahP>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, MEM4EXTERNALPRODUCT<ahP>));
-        external_product_attribute_set = true;
-    }
 
     if constexpr (!CircuitBootstrapSharedGadget<targetP>) {
+        static bool external_product_attribute_set[16] = {};
+        if (gpuNum < 0 || gpuNum >= 16 ||
+            !external_product_attribute_set[gpuNum]) {
+            CuSafeCall(cudaFuncSetAttribute(
+                __CBExternalProductKernel__<ahP>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, MEM4CB_EP<ahP>));
+            if (gpuNum >= 0 && gpuNum < 16)
+                external_product_attribute_set[gpuNum] = true;
+        }
         for (uint32_t i = 0; i < targetP::lₐ; i++) {
             typename targetP::T* const extracted =
                 temptrlwe + static_cast<size_t>(targetP::l + i) * trlwe_elems;
@@ -1254,7 +1399,7 @@ void AnnihilateCircuitBootstrappingWithWorkspace(
                                                      st, gpuNum);
             for (uint32_t k = 0; k < targetP::k; k++) {
                 __CBExternalProductKernel__<ahP>
-                    <<<1, NUM_THREAD4HOMGATE<ahP>, MEM4EXTERNALPRODUCT<ahP>, st>>>(
+                    <<<1, NUM_THREAD4CB_EP<ahP>, MEM4CB_EP<ahP>, st>>>(
                         out + static_cast<size_t>(k * targetP::lₐ + i) *
                                   trlwe_elems,
                         acc, cbsk + static_cast<size_t>(k) * cbsk_one_key_elems,
@@ -1263,27 +1408,25 @@ void AnnihilateCircuitBootstrappingWithWorkspace(
         }
     }
 
-    for (uint32_t i = 0; i < targetP::l; i++) {
-        typename targetP::T* const extracted =
-            temptrlwe + static_cast<size_t>(i) * trlwe_elems;
-        AnnihilateKeySwitchingWithWorkspace<ahP>(
-            out + static_cast<size_t>(main_row_offset + i) * trlwe_elems,
-            extracted, extracted, st, gpuNum);
-    }
+    // Run all targetP::l AnnihilateKeySwitching digits in parallel across SMs.
+    AnnihilateKeySwitchingBatchWithWorkspace<ahP>(
+        out + static_cast<size_t>(main_row_offset) * trlwe_elems, trlwe_elems,
+        temptrlwe, trlwe_elems, temptrlwe, trlwe_elems, targetP::l, st, gpuNum);
 
     if constexpr (CircuitBootstrapSharedGadget<targetP>) {
-        for (uint32_t k = 0; k < targetP::k; k++) {
-            for (uint32_t i = 0; i < targetP::lₐ; i++) {
-                __CBExternalProductKernel__<ahP>
-                    <<<1, NUM_THREAD4HOMGATE<ahP>, MEM4EXTERNALPRODUCT<ahP>, st>>>(
-                        out + static_cast<size_t>(k * targetP::lₐ + i) *
-                                  trlwe_elems,
-                        out + static_cast<size_t>(main_row_offset + i) *
-                                  trlwe_elems,
-                        cbsk + static_cast<size_t>(k) * cbsk_one_key_elems,
-                        *RingHandler<ahP>(gpuNum));
-            }
+        static bool external_product_batch_attribute_set[16] = {};
+        if (gpuNum < 0 || gpuNum >= 16 ||
+            !external_product_batch_attribute_set[gpuNum]) {
+            CuSafeCall(cudaFuncSetAttribute(
+                __CBExternalProductBatchKernel__<ahP, targetP::l, targetP::lₐ>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, MEM4CB_EP<ahP>));
+            if (gpuNum >= 0 && gpuNum < 16)
+                external_product_batch_attribute_set[gpuNum] = true;
         }
+        const dim3 external_grid(targetP::k * targetP::lₐ, 1);
+        __CBExternalProductBatchKernel__<ahP, targetP::l, targetP::lₐ>
+            <<<external_grid, NUM_THREAD4CB_EP<ahP>, MEM4CB_EP<ahP>, st>>>(
+                out, 0, cbsk, *RingHandler<ahP>(gpuNum), 1);
     }
 
     CuCheckError();
@@ -1310,15 +1453,25 @@ void AnnihilateCircuitBootstrappingBatchWithWorkspace(
     constexpr size_t temptrlwe_stride =
         static_cast<size_t>(num_out) * trlwe_elems;
 
-    static bool blindrotate_batch_attribute_set = false;
-    if (!blindrotate_batch_attribute_set) {
+    static bool blindrotate_batch_attribute_set[16] = {};
+    if (gpuNum < 0 || gpuNum >= 16 ||
+        !blindrotate_batch_attribute_set[gpuNum]) {
         CuSafeCall(cudaFuncSetAttribute(
             __BlindRotateCBBatchKernel__<brP, num_out>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, MEM4HOMGATE<targetP>));
-        blindrotate_batch_attribute_set = true;
+            cudaFuncAttributeMaxDynamicSharedMemorySize, MEM4CB_BR_DYN<brP>));
+#if !defined(CUFHE_USE_HIP)
+        const int carveout = MEM4CB_BR_DYN<brP> > 49152 ? 70
+                           : MEM4CB_BR_DYN<brP> >= 24576 ? 55
+                                                         : 35;
+        cudaFuncSetAttribute(
+            __BlindRotateCBBatchKernel__<brP, num_out>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, carveout);
+#endif
+        if (gpuNum >= 0 && gpuNum < 16)
+            blindrotate_batch_attribute_set[gpuNum] = true;
     }
     __BlindRotateCBBatchKernel__<brP, num_out>
-        <<<batch_count, NUM_THREAD4HOMGATE<targetP>, MEM4HOMGATE<targetP>,
+        <<<batch_count, NUM_THREAD4CB_BR<brP>, MEM4CB_BR_DYN<brP>,
            st>>>(acc, trlwe_elems, in, in_stride,
                  BootstrappingKeyStorage<brP>(gpuNum),
 #ifdef USE_KEY_BUNDLE
@@ -1336,12 +1489,14 @@ void AnnihilateCircuitBootstrappingBatchWithWorkspace(
         CBswitchingKeyStorage<ahP>()[gpuNum];
 
     if constexpr (!CircuitBootstrapSharedGadget<targetP>) {
-        static bool external_product_source_attribute_set = false;
-        if (!external_product_source_attribute_set) {
+        static bool external_product_source_attribute_set[16] = {};
+        if (gpuNum < 0 || gpuNum >= 16 ||
+            !external_product_source_attribute_set[gpuNum]) {
             CuSafeCall(cudaFuncSetAttribute(
                 __CBExternalProductFromSourceBatchKernel__<ahP, targetP::lₐ>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, MEM4EXTERNALPRODUCT<ahP>));
-            external_product_source_attribute_set = true;
+                cudaFuncAttributeMaxDynamicSharedMemorySize, MEM4CB_EP<ahP>));
+            if (gpuNum >= 0 && gpuNum < 16)
+                external_product_source_attribute_set[gpuNum] = true;
         }
         const dim3 external_grid(targetP::k, batch_count);
         for (uint32_t i = 0; i < targetP::lₐ; i++) {
@@ -1351,7 +1506,7 @@ void AnnihilateCircuitBootstrappingBatchWithWorkspace(
                 acc, trlwe_elems, extracted, temptrlwe_stride, extracted,
                 temptrlwe_stride, batch_count, st, gpuNum);
             __CBExternalProductFromSourceBatchKernel__<ahP, targetP::lₐ>
-                <<<external_grid, NUM_THREAD4HOMGATE<ahP>, MEM4EXTERNALPRODUCT<ahP>,
+                <<<external_grid, NUM_THREAD4CB_EP<ahP>, MEM4CB_EP<ahP>,
                    st>>>(out, out_stride, i, acc, trlwe_elems, cbsk,
                          *RingHandler<ahP>(gpuNum), batch_count);
         }
@@ -1367,16 +1522,18 @@ void AnnihilateCircuitBootstrappingBatchWithWorkspace(
     }
 
     if constexpr (CircuitBootstrapSharedGadget<targetP>) {
-        static bool external_product_batch_attribute_set = false;
-        if (!external_product_batch_attribute_set) {
+        static bool external_product_batch_attribute_set[16] = {};
+        if (gpuNum < 0 || gpuNum >= 16 ||
+            !external_product_batch_attribute_set[gpuNum]) {
             CuSafeCall(cudaFuncSetAttribute(
                 __CBExternalProductBatchKernel__<ahP, targetP::l, targetP::lₐ>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, MEM4EXTERNALPRODUCT<ahP>));
-            external_product_batch_attribute_set = true;
+                cudaFuncAttributeMaxDynamicSharedMemorySize, MEM4CB_EP<ahP>));
+            if (gpuNum >= 0 && gpuNum < 16)
+                external_product_batch_attribute_set[gpuNum] = true;
         }
         const dim3 external_grid(targetP::k * targetP::lₐ, batch_count);
         __CBExternalProductBatchKernel__<ahP, targetP::l, targetP::lₐ>
-            <<<external_grid, NUM_THREAD4HOMGATE<ahP>, MEM4EXTERNALPRODUCT<ahP>, st>>>(
+            <<<external_grid, NUM_THREAD4CB_EP<ahP>, MEM4CB_EP<ahP>, st>>>(
                 out, out_stride, cbsk, *RingHandler<ahP>(gpuNum), batch_count);
     }
 

@@ -20,6 +20,10 @@ __constant__ uint32_t d_const_forward_root_31_shoup[TFHEpp::lvl1param::n];
 __constant__ uint32_t d_const_inverse_root_31_shoup[TFHEpp::lvl1param::n];
 __constant__ uint64_t d_const_forward_root_64[TFHEpp::lvl2param::n];
 __constant__ uint64_t d_const_inverse_root_64[TFHEpp::lvl2param::n];
+#if defined(USE_FFT) && defined(USE_GPU_FFT)
+__constant__ double2 d_const_fft_forward_root_512[512];
+__constant__ double2 d_const_fft_inverse_root_512[512];
+#endif
 
 // Host-side storage for NTT parameters per GPU
 std::vector<SmallNTTParams<TFHEpp::lvl1param::n, 32>> g_small_ntt_params;
@@ -476,6 +480,14 @@ void CuGPUFFTHandler<TFHEpp::lvl1param::n, 32>::SetDevicePointers(int device_id)
                               cudaMemcpyHostToDevice));
         CuSafeCall(cudaMemcpy(params.untwist, g_gpufft_untwist.data(),
                               table_bytes, cudaMemcpyHostToDevice));
+        if constexpr (kHalfLength == 512) {
+            CuSafeCall(cudaMemcpyToSymbol(d_const_fft_forward_root_512,
+                                          g_gpufft_forward_root.data(),
+                                          table_bytes));
+            CuSafeCall(cudaMemcpyToSymbol(d_const_fft_inverse_root_512,
+                                          g_gpufft_inverse_root.data(),
+                                          table_bytes));
+        }
 
         params.initialized = true;
     }
@@ -568,6 +580,14 @@ void CuGPUFFTHandler<TFHEpp::lvl2param::n, 64>::SetDevicePointers(int device_id)
                               table_bytes, cudaMemcpyHostToDevice));
         CuSafeCall(cudaMemcpy(params.untwist, g_gpufft2048_untwist.data(),
                               table_bytes, cudaMemcpyHostToDevice));
+        if constexpr (kHalfLength == 512) {
+            CuSafeCall(cudaMemcpyToSymbol(d_const_fft_forward_root_512,
+                                          g_gpufft2048_forward_root.data(),
+                                          table_bytes));
+            CuSafeCall(cudaMemcpyToSymbol(d_const_fft_inverse_root_512,
+                                          g_gpufft2048_inverse_root.data(),
+                                          table_bytes));
+        }
 
         params.initialized = true;
     }
@@ -647,7 +667,13 @@ __global__ void __ComputeXaiFFT__(NTTValue* const xai_fft,
         for (int s = 0; s < GPUFFTSharedSyncCount<N>(); s++) __syncthreads();
     }
 
-    if (tid < HALF_N) {
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<TFHEpp::lvl1param>) {
+        if (tid < FFT_THREADS) {
+            xai_fft[a * HALF_N + tid] = sh_fft[2 * tid];
+            xai_fft[a * HALF_N + FFT_THREADS + tid] = sh_fft[2 * tid + 1];
+        }
+    }
+    else if (tid < HALF_N) {
         xai_fft[a * HALF_N + tid] = sh_fft[tid];
     }
 }
@@ -820,7 +846,13 @@ __global__ void __ComputeXaiFFT__(NTTValue* const xai_fft)
         for (int s = 0; s < 11; s++) __syncthreads();
     }
 
-    if (tid < HALF_N) {
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<TFHEpp::lvl1param>) {
+        if (tid < FFT_THREADS) {
+            xai_fft[a * HALF_N + tid] = sh_fft[2 * tid];
+            xai_fft[a * HALF_N + FFT_THREADS + tid] = sh_fft[2 * tid + 1];
+        }
+    }
+    else if (tid < HALF_N) {
         xai_fft[a * HALF_N + tid] = sh_fft[tid];
     }
 }
@@ -1198,7 +1230,13 @@ __global__ void __ComputeXaiFFT_lvl2__(NTTValue* const xai_fft,
         for (int s = 0; s < GPUFFTSharedSyncCount<N>(); s++) __syncthreads();
     }
 
-    if (tid < HALF_N) {
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<TFHEpp::lvl2param>) {
+        if (tid < FFT_THREADS) {
+            xai_fft[a * HALF_N + tid] = sh_fft[2 * tid];
+            xai_fft[a * HALF_N + FFT_THREADS + tid] = sh_fft[2 * tid + 1];
+        }
+    }
+    else if (tid < HALF_N) {
         xai_fft[a * HALF_N + tid] = sh_fft[tid];
     }
 }

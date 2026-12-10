@@ -481,6 +481,56 @@ __device__ __forceinline__ void IdentityKeySwitchPreAddPrepared16(
             if (tid + 512 < output_size) lwe[tid + 512] = sum1;
             return;
         }
+        if (blockDim.x == 256 && output_size <= 768) {
+            // 256-thread CTA: each thread accumulates 3 coalesced outputs
+            // (tid, tid+256, tid+512) in a single warp-broadcast pass.
+            const int o1 = tid + 256;
+            const int o2 = tid + 512 < output_size ? tid + 512 : tid;
+            uint32_t sum0 = 0, sum1 = 0, sum2 = 0;
+            if (o2 == output_size - 1) {
+                const typename P::domainP::T added =
+                    casign * ina[P::domainP::k * P::domainP::n] +
+                    cbsign * inb[P::domainP::k * P::domainP::n] + offset;
+                sum2 = KeySwitchTorusConvert<P>(added);
+            }
+            static_assert(count * P::t % 32 == 0);
+            static_assert(uint64_t(count) * P::t * halfbase * output_size * sizeof(*ksk) < (1ULL << 31));
+            for (int d = 0; d < count * P::t; d += 32) {
+                const uint32_t packed = rows[d + (tid & 31)];
+                const uint32_t lane_row = packed == UINT16_MAX ? UINT32_MAX :
+                    ((packed & 0x7fffU) * output_size * sizeof(*ksk)) |
+                    ((packed & 0x8000U) << 16);
+#pragma unroll
+                for (int step = 0; step < 32; ++step) {
+                    const uint32_t row = __shfl_sync(0xffffffff, lane_row, step);
+                    const uintptr_t address = reinterpret_cast<uintptr_t>(ksk) +
+                        uintptr_t(row & 0x7fffffffU);
+                    uint32_t value0, value1, value2;
+                    asm("{ .reg .pred valid, third;\n\t"
+                        "setp.ne.u32 valid, %6, 0xffffffff;\n\t"
+                        "setp.ne.u32 third, %7, 0;\n\t"
+                        "and.pred third, third, valid;\n\t"
+                        "mov.u32 %0, 0;\n\t"
+                        "mov.u32 %1, 0;\n\t"
+                        "mov.u32 %2, 0;\n\t"
+                        "@valid ld.global.nc.u16 %0, [%3];\n\t"
+                        "@valid ld.global.nc.u16 %1, [%4];\n\t"
+                        "@third ld.global.nc.u16 %2, [%5];\n\t}"
+                        : "=&r"(value0), "=&r"(value1), "=&r"(value2)
+                        : "l"(address + tid * sizeof(*ksk)),
+                          "l"(address + o1 * sizeof(*ksk)),
+                          "l"(address + o2 * sizeof(*ksk)), "r"(row),
+                          "r"(uint32_t(tid + 512 < output_size)));
+                    sum0 = row & 0x80000000U ? sum0 + value0 : sum0 - value0;
+                    sum1 = row & 0x80000000U ? sum1 + value1 : sum1 - value1;
+                    sum2 = row & 0x80000000U ? sum2 + value2 : sum2 - value2;
+                }
+            }
+            lwe[tid] = sum0;
+            lwe[o1] = sum1;
+            if (tid + 512 < output_size) lwe[tid + 512] = sum2;
+            return;
+        }
     }
 #endif
     for (int i = tid; i < output_size; i += blockDim.x) {
@@ -580,7 +630,7 @@ __device__ __forceinline__ void KeySwitchPrepared32(
         return;
     }
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(CUFHE_USE_HIP)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ >= 890) && !defined(CUFHE_USE_HIP)
     if constexpr (!ExtractFromTRLWE && Threads == 512 &&
                   output_size > Threads && output_size <= 2 * Threads) {
         static_assert(std::is_same_v<typename P::targetP::T, uint16_t>);
@@ -610,6 +660,41 @@ __device__ __forceinline__ void KeySwitchPrepared32(
         }
         lwe[tid] = sum0;
         if (other < output_size) lwe[other] = sum1;
+        return;
+    }
+    if constexpr (Threads == 256 && output_size > 2 * Threads && output_size <= 3 * Threads) {
+        static_assert(std::is_same_v<typename P::targetP::T, uint16_t>);
+        const int o1 = tid + Threads;
+        const int o2 = tid + 2 * Threads;
+        uint32_t sum0 = 0, sum1 = 0, sum2 = 0;
+        if constexpr (use_subset_key_switch<P>) {
+            sum0 = KeySwitchTorusConvert<P>(saved[0]);
+            sum1 = KeySwitchTorusConvert<P>(saved[1]);
+        }
+        if (o2 < output_size) {
+            if (o2 == output_size - 1) sum2 = rows[count * P::t];
+            else if constexpr (use_subset_key_switch<P>) sum2 = KeySwitchTorusConvert<P>(saved[2]);
+        }
+        for (int key_index = 0; key_index < count; ++key_index) {
+#pragma unroll
+            for (int k = 0; k < P::t; ++k) {
+                const uint32_t row = rows[key_index * P::t + k];
+                if (row != UINT32_MAX) {
+                    const auto* key_row = ksk + (row & 0x7fffffffU);
+                    const auto value0 = __ldg(key_row + tid);
+                    const auto value1 = __ldg(key_row + o1);
+                    sum0 = row & 0x80000000U ? sum0 + value0 : sum0 - value0;
+                    sum1 = row & 0x80000000U ? sum1 + value1 : sum1 - value1;
+                    if (o2 < output_size) {
+                        const auto value2 = __ldg(key_row + o2);
+                        sum2 = row & 0x80000000U ? sum2 + value2 : sum2 - value2;
+                    }
+                }
+            }
+        }
+        lwe[tid] = sum0;
+        lwe[o1] = sum1;
+        if (o2 < output_size) lwe[o2] = sum2;
         return;
     }
 #endif
@@ -704,7 +789,7 @@ __device__ __forceinline__ void KeySwitchPrepared16(
     }
 #endif
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ >= 890) && !defined(CUFHE_USE_HIP)
-    if constexpr (Threads == 512 && output_size > Threads && output_size <= 2 * Threads) {
+    if constexpr ((Threads == 512 || Threads == 256) && output_size > 512 && output_size <= 768) {
         if constexpr (!ExtractFromTRLWE) {
             // The already-combined MUX/NMux input benefits from five outputs
             // per thread. Binary gates retain the measured two-output path.
@@ -763,6 +848,49 @@ __device__ __forceinline__ void KeySwitchPrepared16(
                 for (int e = 0; e < 5; ++e)
                     if (first + e < output_size) lwe[first + e] = sum[e];
             }
+            return;
+        }
+        if constexpr (Threads == 256) {
+            const int o1 = tid + 256;
+            const int o2 = tid + 512 < output_size ? tid + 512 : tid;
+            uint32_t sum0 = 0, sum1 = 0;
+            uint32_t sum2 = (tid + 512 == output_size - 1) ? rows[domain_size * P::t] : 0;
+            static_assert(domain_size * P::t % 32 == 0);
+            static_assert(uint64_t(domain_size) * P::t * halfbase * output_size * sizeof(*ksk) < (1ULL << 31));
+            for (int d = 0; d < domain_size * P::t; d += 32) {
+                const uint32_t packed = rows[d + (tid & 31)];
+                const uint32_t lane_row = packed == UINT16_MAX ? UINT32_MAX :
+                    ((packed & 0x7fffU) * output_size * sizeof(*ksk)) |
+                    ((packed & 0x8000U) << 16);
+#pragma unroll
+                for (int step = 0; step < 32; ++step) {
+                    const uint32_t row = __shfl_sync(0xffffffff, lane_row, step);
+                    const uintptr_t address = reinterpret_cast<uintptr_t>(ksk) +
+                        uintptr_t(row & 0x7fffffffU);
+                    uint32_t value0, value1, value2;
+                    asm("{ .reg .pred valid, third;\n\t"
+                        "setp.ne.u32 valid, %6, 0xffffffff;\n\t"
+                        "setp.ne.u32 third, %7, 0;\n\t"
+                        "and.pred third, third, valid;\n\t"
+                        "mov.u32 %0, 0;\n\t"
+                        "mov.u32 %1, 0;\n\t"
+                        "mov.u32 %2, 0;\n\t"
+                        "@valid ld.global.nc.u16 %0, [%3];\n\t"
+                        "@valid ld.global.nc.u16 %1, [%4];\n\t"
+                        "@third ld.global.nc.u16 %2, [%5];\n\t}"
+                        : "=&r"(value0), "=&r"(value1), "=&r"(value2)
+                        : "l"(address + tid * sizeof(*ksk)),
+                          "l"(address + o1 * sizeof(*ksk)),
+                          "l"(address + o2 * sizeof(*ksk)), "r"(row),
+                          "r"(uint32_t(tid + 512 < output_size)));
+                    sum0 = row & 0x80000000U ? sum0 + value0 : sum0 - value0;
+                    sum1 = row & 0x80000000U ? sum1 + value1 : sum1 - value1;
+                    sum2 = row & 0x80000000U ? sum2 + value2 : sum2 - value2;
+                }
+            }
+            lwe[tid] = sum0;
+            lwe[o1] = sum1;
+            if (tid + 512 < output_size) lwe[tid + 512] = sum2;
             return;
         }
         // Adjacent output pairs share one descriptor traversal. Keep the

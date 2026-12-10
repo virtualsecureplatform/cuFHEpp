@@ -17,8 +17,8 @@
         "ENABLE_TEST": "ON",
         "USE_BLOCK_BINARY": "ON",
         "USE_CUDA_MIN_BLOCKS": "ON",
-        "CUFHE_CUDA_NTT_MIN_BLOCKS_SM80": "1",
-        "CUFHE_CUDA_FFT_MIN_BLOCKS_SM80": "1",
+        "CUFHE_CUDA_NTT_MIN_BLOCKS_SM80": "2",
+        "CUFHE_CUDA_FFT_MIN_BLOCKS_SM80": "2",
         "USE_CUDA_COOPERATIVE_SCALAR": "OFF"
       }
     },

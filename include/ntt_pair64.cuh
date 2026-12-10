@@ -191,7 +191,7 @@ __device__ __forceinline__ void SmallInverseNTTPair64(
         if (stage == (Power - 6) / 2 - 1) {
             SmallGentlemanSandeUnit<Power, 64, NativeAdd>(a, b, d_const_inverse_root_64[rlo]);
             SmallGentlemanSandeUnit<Power, 64, NativeAdd>(c, d, d_const_inverse_root_64[rhi]);
-#ifdef USE_HIP_SCALED_INVERSE64
+#if defined(USE_HIP_SCALED_INVERSE64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP))
             SmallGentlemanSandeGoldilocksScaledUnit<Power, NativeAdd>(a, c, d_const_inverse_root_64[r1]);
             SmallGentlemanSandeGoldilocksScaledUnit<Power, NativeAdd>(b, d, d_const_inverse_root_64[r1]);
 #else
@@ -256,7 +256,7 @@ __device__ __forceinline__ void SmallInverseNTTReturnPair64(
             if (stage == (Power - 6) / 2 - 1) {
                 SmallGentlemanSandeUnit<Power, 64, NativeAdd>(a, b, d_const_inverse_root_64[rlo]);
                 SmallGentlemanSandeUnit<Power, 64, NativeAdd>(c, d, d_const_inverse_root_64[rhi]);
-#if defined(USE_HIP_SCALED_INVERSE64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890)
+#if defined(USE_HIP_SCALED_INVERSE64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP))
                 SmallGentlemanSandeGoldilocksScaledUnit<Power, NativeAdd>(a, c, d_const_inverse_root_64[r1]);
                 SmallGentlemanSandeGoldilocksScaledUnit<Power, NativeAdd>(b, d, d_const_inverse_root_64[r1]);
 #else
@@ -285,6 +285,363 @@ __device__ __forceinline__ void SmallInverseNTTReturnPair64(
 #endif
     if (tid >= Quarter) {
         output_pair[0] = sh[tid]; output_pair[1] = sh[tid + N / 2];
+    }
+}
+
+__device__ __forceinline__ uint64_t SmallNTTLoadU64CG(const uint64_t* ptr)
+{
+#if defined(__CUDA_ARCH__) && !defined(CUFHE_USE_HIP)
+    uint64_t v;
+    asm volatile("ld.global.cg.u64 %0, [%1];" : "=l"(v) : "l"(ptr));
+    return v;
+#else
+    return *reinterpret_cast<const volatile uint64_t*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ void SmallNTTStoreU64CG(uint64_t* ptr, uint64_t v)
+{
+#if defined(__CUDA_ARCH__) && !defined(CUFHE_USE_HIP)
+    asm volatile("st.global.cg.u64 [%0], %1;" :: "l"(ptr), "l"(v));
+#else
+    *reinterpret_cast<volatile uint64_t*>(ptr) = v;
+#endif
+}
+
+template <class targetP, bool NativeSubtract = false, int NativeAdd = 0,
+          bool UniformRoot = false, bool GlobalCG = false>
+__device__ __forceinline__ void SmallForwardNTTPair64FusedDecompToRegs(
+    uint64_t* sh0, uint64_t* sh1, const typename targetP::T* trlwe,
+    uint32_t pair_first_row, typename targetP::T decomp_offset,
+    const uint64_t* roots, int tid,
+    uint64_t& u0, uint64_t& v0, uint64_t& u1, uint64_t& v1)
+{
+    constexpr int Power = targetP::nbit;
+    constexpr uint32_t N = 1U << Power;
+    constexpr int Quarter = 1 << (Power - 2);
+    static_assert(Power == TFHEpp::lvl2param::nbit && Power >= 8 && (Power - 6) % 2 == 0);
+
+    uint64_t* const work = tid < Quarter ? sh0 : sh1;
+    const int ptid = tid & (Quarter - 1);
+    const uint32_t row = pair_first_row + (tid < Quarter ? 0u : 1u);
+    const uint32_t component = row / targetP::l;
+    const uint32_t digit = row % targetP::l;
+    const uint32_t shift_bits = 64 - (digit + 1) * targetP::Bgbit;
+    constexpr uint64_t mask = targetP::Bg - 1;
+    constexpr int32_t half_bg = targetP::Bg / 2;
+
+    int t = 1 << (Power - 1), shift = Power - 1, m = 1;
+    {
+        const int half_t = t >> 1;
+        const typename targetP::T* const poly = trlwe + component * N;
+        auto load_decomp = [&](int idx) -> uint64_t {
+            const typename targetP::T raw =
+                GlobalCG ? SmallNTTLoadU64CG(poly + idx) : poly[idx];
+            const typename targetP::T value = raw + decomp_offset;
+            const int32_t d = static_cast<int32_t>((value >> shift_bits) & mask) - half_bg;
+            return signed_int_to_ntt_mod<N, 64>(d);
+        };
+        uint64_t a = load_decomp(ptid);
+        uint64_t b = load_decomp(ptid + half_t);
+        uint64_t c = load_decomp(ptid + t);
+        uint64_t d = load_decomp(ptid + t + half_t);
+        SmallCooleyTukeyGoldilocksRoot1Unit<NativeAdd>(a, c);
+        SmallCooleyTukeyGoldilocksRoot1Unit<NativeAdd>(b, d);
+        SmallCooleyTukeyUnit<Power, 64, false, NativeAdd>(a, b, d_const_forward_root_64[2]);
+        SmallCooleyTukeyUnit<Power, 64, false, NativeAdd>(c, d, d_const_forward_root_64[3]);
+        work[ptid] = a; work[ptid + half_t] = b;
+        work[ptid + t] = c; work[ptid + t + half_t] = d;
+        t >>= 2; shift -= 2; m <<= 2;
+        __syncthreads();
+    }
+#pragma unroll
+    for (int stage = 1; stage < (Power - 6) / 2; ++stage) {
+        const int half_t = t >> 1;
+        const int group = ptid >> (shift - 1);
+        const int address = (group << (shift + 1)) + (ptid & (half_t - 1));
+        const int r0 = m + group, rlo = 2 * m + 2 * group, rhi = rlo + 1;
+        uint64_t a = work[address], b = work[address + half_t];
+        uint64_t c = work[address + t], d = work[address + t + half_t];
+        SmallCooleyTukeyRadix4Unit<Power, 64, false, NativeAdd>(a, b, c, d,
+            d_const_forward_root_64[r0], d_const_forward_root_64[rlo],
+            d_const_forward_root_64[rhi]);
+        work[address] = a; work[address + half_t] = b;
+        work[address + t] = c; work[address + t + half_t] = d;
+        t >>= 2; shift -= 2; m <<= 2;
+        __syncthreads();
+    }
+
+    const int address = ((tid >> 5) << 5) + tid;
+    u0 = sh0[address]; v0 = sh0[address + 32];
+    u1 = sh1[address]; v1 = sh1[address + 32];
+    PairButterfly64<Power, false, NativeSubtract, NativeAdd, UniformRoot>(
+        u0, v0, u1, v1, roots, m + (tid >> 5));
+    const bool upper = (tid & 16) != 0;
+    auto pu0 = SmallNTTShuffleXor(u0, 16), pv0 = SmallNTTShuffleXor(v0, 16);
+    auto pu1 = SmallNTTShuffleXor(u1, 16), pv1 = SmallNTTShuffleXor(v1, 16);
+    u0 = upper ? pv0 : u0; v0 = upper ? v0 : pu0;
+    u1 = upper ? pv1 : u1; v1 = upper ? v1 : pu1;
+    shift = 4; m <<= 1;
+    PairButterfly64<Power, false, NativeSubtract, NativeAdd>(
+        u0, v0, u1, v1, roots, m + (tid >> shift));
+#pragma unroll
+    for (int mask_s = 8; mask_s >= 1; mask_s >>= 1) {
+        const bool high = (tid & mask_s) != 0;
+        const auto p0 = SmallNTTShuffleXor(high ? u0 : v0, mask_s);
+        const auto p1 = SmallNTTShuffleXor(high ? u1 : v1, mask_s);
+        if (high) { u0 = p0; u1 = p1; } else { v0 = p0; v1 = p1; }
+        --shift; m <<= 1;
+        PairButterfly64<Power, false, NativeSubtract, NativeAdd>(
+            u0, v0, u1, v1, roots, m + (tid >> shift));
+    }
+}
+
+template <class targetP, bool NativeSubtract = false, int NativeAdd = 0, bool GlobalCG = false>
+__device__ __forceinline__ void SmallForwardNTT64FusedDecompToRegs(
+    uint64_t* sh, const typename targetP::T* trlwe,
+    uint32_t row, typename targetP::T decomp_offset,
+    const uint64_t* roots, int tid,
+    uint64_t& u, uint64_t& v)
+{
+    constexpr int Power = targetP::nbit;
+    constexpr uint32_t N = 1U << Power;
+    constexpr int Quarter = 1 << (Power - 2);
+    static_assert(Power == TFHEpp::lvl2param::nbit && Power >= 8 && (Power - 6) % 2 == 0);
+
+    const uint32_t component = row / targetP::l;
+    const uint32_t digit = row % targetP::l;
+    const uint32_t shift_bits = 64 - (digit + 1) * targetP::Bgbit;
+    constexpr uint64_t mask = targetP::Bg - 1;
+    constexpr int32_t half_bg = targetP::Bg / 2;
+
+    int t = 1 << (Power - 1), shift = Power - 1, m = 1;
+    if (tid < Quarter) {
+        const int half_t = t >> 1;
+        const typename targetP::T* const poly = trlwe + component * N;
+        auto load_decomp = [&](int idx) -> uint64_t {
+            const typename targetP::T raw =
+                GlobalCG ? SmallNTTLoadU64CG(poly + idx) : poly[idx];
+            const typename targetP::T value = raw + decomp_offset;
+            const int32_t d = static_cast<int32_t>((value >> shift_bits) & mask) - half_bg;
+            return signed_int_to_ntt_mod<N, 64>(d);
+        };
+        uint64_t a = load_decomp(tid);
+        uint64_t b = load_decomp(tid + half_t);
+        uint64_t c = load_decomp(tid + t);
+        uint64_t d = load_decomp(tid + t + half_t);
+        SmallCooleyTukeyGoldilocksRoot1Unit<NativeAdd>(a, c);
+        SmallCooleyTukeyGoldilocksRoot1Unit<NativeAdd>(b, d);
+        SmallCooleyTukeyUnit<Power, 64, false, NativeAdd>(a, b, d_const_forward_root_64[2]);
+        SmallCooleyTukeyUnit<Power, 64, false, NativeAdd>(c, d, d_const_forward_root_64[3]);
+        sh[tid] = a; sh[tid + half_t] = b;
+        sh[tid + t] = c; sh[tid + t + half_t] = d;
+    }
+    t >>= 2; shift -= 2; m <<= 2;
+    __syncthreads();
+
+#pragma unroll
+    for (int stage = 1; stage < (Power - 6) / 2; ++stage) {
+        if (tid < Quarter) {
+            const int half_t = t >> 1;
+            const int group = tid >> (shift - 1);
+            const int address = (group << (shift + 1)) + (tid & (half_t - 1));
+            const int r0 = m + group, rlo = 2 * m + 2 * group, rhi = rlo + 1;
+            uint64_t a = sh[address], b = sh[address + half_t];
+            uint64_t c = sh[address + t], d = sh[address + t + half_t];
+            SmallCooleyTukeyRadix4Unit<Power, 64, false, NativeAdd>(a, b, c, d,
+                d_const_forward_root_64[r0], d_const_forward_root_64[rlo],
+                d_const_forward_root_64[rhi]);
+            sh[address] = a; sh[address + half_t] = b;
+            sh[address + t] = c; sh[address + t + half_t] = d;
+        }
+        t >>= 2; shift -= 2; m <<= 2;
+        __syncthreads();
+    }
+
+    const int address = ((tid >> 5) << 5) + tid;
+    u = sh[address]; v = sh[address + 32];
+    SmallCooleyTukeyUnit<Power, 64, NativeSubtract, NativeAdd>(
+        u, v, __ldg(roots + m + (tid >> 5)));
+    const bool upper = (tid & 16) != 0;
+    const uint64_t pu = SmallNTTShuffleXor(u, 16), pv = SmallNTTShuffleXor(v, 16);
+    u = upper ? pv : u; v = upper ? v : pu;
+    shift = 4; m <<= 1;
+    SmallCooleyTukeyUnit<Power, 64, NativeSubtract, NativeAdd>(
+        u, v, __ldg(roots + m + (tid >> shift)));
+#pragma unroll
+    for (int mask_s = 8; mask_s >= 1; mask_s >>= 1) {
+        const bool high = (tid & mask_s) != 0;
+        const uint64_t peer = SmallNTTShuffleXor(high ? u : v, mask_s);
+        if (high) u = peer; else v = peer;
+        --shift; m <<= 1;
+        SmallCooleyTukeyUnit<Power, 64, NativeSubtract, NativeAdd>(
+            u, v, __ldg(roots + m + (tid >> shift)));
+    }
+}
+
+template <int Power, int NativeAdd = 0, bool UniformRoot = false,
+          bool AddToTorus = true, bool GlobalCG = false>
+__device__ __forceinline__ void SmallInverseNTTPair64FromRegs(
+    uint64_t* sh0, uint64_t* sh1,
+    uint64_t u0, uint64_t v0, uint64_t u1, uint64_t v1,
+    const uint64_t* roots, uint64_t n_inverse, int tid,
+    uint64_t* torus = nullptr)
+{
+    constexpr uint32_t N = 1U << Power;
+    constexpr int Quarter = 1 << (Power - 2);
+    static_assert(Power == TFHEpp::lvl2param::nbit && Power >= 8 && (Power - 6) % 2 == 0);
+
+    int shift = 0, m = 1 << (Power - 1);
+    PairButterfly64<Power, true, false, NativeAdd>(u0, v0, u1, v1, roots, m + (tid >> shift));
+#pragma unroll
+    for (int mask = 1; mask <= 8; mask <<= 1) {
+        const bool high = (tid & mask) != 0;
+        const auto p0 = SmallNTTShuffleXor(high ? u0 : v0, mask);
+        const auto p1 = SmallNTTShuffleXor(high ? u1 : v1, mask);
+        if (high) { u0 = p0; u1 = p1; } else { v0 = p0; v1 = p1; }
+        ++shift; m >>= 1;
+        PairButterfly64<Power, true, false, NativeAdd>(u0, v0, u1, v1, roots, m + (tid >> shift));
+    }
+    const bool upper = (tid & 16) != 0;
+    const auto pu0 = SmallNTTShuffleXor(u0, 16), pv0 = SmallNTTShuffleXor(v0, 16);
+    const auto pu1 = SmallNTTShuffleXor(u1, 16), pv1 = SmallNTTShuffleXor(v1, 16);
+    u0 = upper ? pv0 : u0; v0 = upper ? v0 : pu0;
+    u1 = upper ? pv1 : u1; v1 = upper ? v1 : pu1;
+    ++shift; m >>= 1;
+    PairButterfly64<Power, true, false, NativeAdd, UniformRoot>(u0, v0, u1, v1, roots, m + (tid >> shift));
+    __syncthreads();
+    const int boundary = ((tid >> 5) << 5) + tid;
+    sh0[boundary] = u0; sh0[boundary + 32] = v0;
+    sh1[boundary] = u1; sh1[boundary + 32] = v1;
+    __syncthreads();
+
+    uint64_t* const work = tid < Quarter ? sh0 : sh1;
+    const int ptid = tid & (Quarter - 1);
+    int t = 64; shift = 6; m >>= 1;
+#pragma unroll
+    for (int stage = 0; stage < (Power - 6) / 2; ++stage) {
+        const int group = ptid >> shift, offset = ptid & (t - 1);
+        const int addr = (group << (shift + 2)) + offset;
+        const int rlo = m + 2 * group, rhi = rlo + 1, r1 = (m >> 1) + group;
+        uint64_t a = work[addr], b = work[addr + t];
+        uint64_t c = work[addr + 2 * t], d = work[addr + 3 * t];
+        if (stage == (Power - 6) / 2 - 1) {
+            SmallGentlemanSandeUnit<Power, 64, NativeAdd>(a, b, d_const_inverse_root_64[rlo]);
+            SmallGentlemanSandeUnit<Power, 64, NativeAdd>(c, d, d_const_inverse_root_64[rhi]);
+#if defined(USE_HIP_SCALED_INVERSE64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP))
+            SmallGentlemanSandeGoldilocksScaledUnit<Power, NativeAdd>(a, c, d_const_inverse_root_64[r1]);
+            SmallGentlemanSandeGoldilocksScaledUnit<Power, NativeAdd>(b, d, d_const_inverse_root_64[r1]);
+#else
+            SmallGentlemanSandeScaledUnit<Power, 64, NativeAdd>(a, c, d_const_inverse_root_64[r1], n_inverse);
+            SmallGentlemanSandeScaledUnit<Power, 64, NativeAdd>(b, d, d_const_inverse_root_64[r1], n_inverse);
+#endif
+            if constexpr (AddToTorus) {
+                uint64_t* const out_poly = tid < Quarter ? torus : torus + N;
+                auto add_to = [&](int idx, uint64_t field_val) {
+                    const uint64_t delta = ntt_mod_to_torus64<N, 64, true>(field_val);
+                    if constexpr (GlobalCG)
+                        SmallNTTStoreU64CG(out_poly + idx, SmallNTTLoadU64CG(out_poly + idx) + delta);
+                    else
+                        out_poly[idx] += delta;
+                };
+                add_to(addr, a);
+                add_to(addr + t, b);
+                add_to(addr + 2 * t, c);
+                add_to(addr + 3 * t, d);
+            } else {
+                work[addr] = a; work[addr + t] = b;
+                work[addr + 2 * t] = c; work[addr + 3 * t] = d;
+            }
+        } else {
+            SmallGentlemanSandeRadix4Unit<Power, 64, NativeAdd>(a, b, c, d,
+                d_const_inverse_root_64[rlo], d_const_inverse_root_64[rhi],
+                d_const_inverse_root_64[r1]);
+            work[addr] = a; work[addr + t] = b;
+            work[addr + 2 * t] = c; work[addr + 3 * t] = d;
+        }
+        t <<= 2; shift += 2; m >>= 2;
+        __syncthreads();
+    }
+}
+
+template <int Power, int NativeAdd = 0, bool AddToTorus = true, bool GlobalCG = false>
+__device__ __forceinline__ void SmallInverseNTT64FromRegs(
+    uint64_t* sh, uint64_t u, uint64_t v,
+    const uint64_t* roots, uint64_t n_inverse, int tid,
+    uint64_t* torus_poly = nullptr)
+{
+    constexpr uint32_t N = 1U << Power;
+    constexpr int Quarter = 1 << (Power - 2);
+    static_assert(Power == TFHEpp::lvl2param::nbit && Power >= 8 && (Power - 6) % 2 == 0);
+
+    int shift = 0, m = N / 2;
+    SmallGentlemanSandeUnit<Power, 64, NativeAdd>(u, v, __ldg(roots + m + tid));
+    ++shift; m >>= 1;
+#pragma unroll
+    for (int mask = 1; mask <= 8; mask <<= 1) {
+        const bool high = (tid & mask) != 0;
+        const uint64_t peer = SmallNTTShuffleXor(high ? u : v, mask);
+        if (high) u = peer; else v = peer;
+        SmallGentlemanSandeUnit<Power, 64, NativeAdd>(
+            u, v, __ldg(roots + m + (tid >> shift)));
+        ++shift; m >>= 1;
+    }
+    const bool upper = (tid & 16) != 0;
+    const uint64_t peer_u = SmallNTTShuffleXor(u, 16);
+    const uint64_t peer_v = SmallNTTShuffleXor(v, 16);
+    u = upper ? peer_v : u; v = upper ? v : peer_u;
+    SmallGentlemanSandeUnit<Power, 64, NativeAdd>(
+        u, v, __ldg(roots + m + (tid >> shift)));
+    __syncthreads();
+    const int boundary = ((tid >> 5) << 5) + tid;
+    sh[boundary] = u; sh[boundary + 32] = v;
+    __syncthreads();
+
+    int t = 64; shift = 6; m >>= 1;
+#pragma unroll
+    for (int stage = 0; stage < (Power - 6) / 2; ++stage) {
+        if (tid < Quarter) {
+            const int group = tid >> shift, offset = tid & (t - 1);
+            const int addr = (group << (shift + 2)) + offset;
+            const int rlo = m + 2 * group, rhi = rlo + 1, r1 = (m >> 1) + group;
+            uint64_t a = sh[addr], b = sh[addr + t];
+            uint64_t c = sh[addr + 2 * t], d = sh[addr + 3 * t];
+            if (stage == (Power - 6) / 2 - 1) {
+                SmallGentlemanSandeUnit<Power, 64, NativeAdd>(a, b, d_const_inverse_root_64[rlo]);
+                SmallGentlemanSandeUnit<Power, 64, NativeAdd>(c, d, d_const_inverse_root_64[rhi]);
+#if defined(USE_HIP_SCALED_INVERSE64) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUFHE_USE_HIP))
+                SmallGentlemanSandeGoldilocksScaledUnit<Power, NativeAdd>(a, c, d_const_inverse_root_64[r1]);
+                SmallGentlemanSandeGoldilocksScaledUnit<Power, NativeAdd>(b, d, d_const_inverse_root_64[r1]);
+#else
+                SmallGentlemanSandeScaledUnit<Power, 64, NativeAdd>(a, c, d_const_inverse_root_64[r1], n_inverse);
+                SmallGentlemanSandeScaledUnit<Power, 64, NativeAdd>(b, d, d_const_inverse_root_64[r1], n_inverse);
+#endif
+                if constexpr (AddToTorus) {
+                    auto add_to = [&](int idx, uint64_t field_val) {
+                        const uint64_t delta = ntt_mod_to_torus64<N, 64, true>(field_val);
+                        if constexpr (GlobalCG)
+                            SmallNTTStoreU64CG(torus_poly + idx, SmallNTTLoadU64CG(torus_poly + idx) + delta);
+                        else
+                            torus_poly[idx] += delta;
+                    };
+                    add_to(addr, a);
+                    add_to(addr + t, b);
+                    add_to(addr + 2 * t, c);
+                    add_to(addr + 3 * t, d);
+                } else {
+                    sh[addr] = a; sh[addr + t] = b;
+                    sh[addr + 2 * t] = c; sh[addr + 3 * t] = d;
+                }
+            } else {
+                SmallGentlemanSandeRadix4Unit<Power, 64, NativeAdd>(a, b, c, d,
+                    d_const_inverse_root_64[rlo], d_const_inverse_root_64[rhi],
+                    d_const_inverse_root_64[r1]);
+                sh[addr] = a; sh[addr + t] = b;
+                sh[addr + 2 * t] = c; sh[addr + 3 * t] = d;
+            }
+        }
+        t <<= 2; shift += 2; m >>= 2;
+        __syncthreads();
     }
 }
 #endif
