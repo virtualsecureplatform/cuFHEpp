@@ -3401,6 +3401,223 @@ __device__ __forceinline__ void GPUFFTInverse512FromRegs(
 }
 
 /**
+ * Paired register-handoff forward GPU-FFT for two independent N/2=512 complex
+ * vectors (256 threads, sh0[512] and sh1[512]).
+ * Runs Radix-4 Stages 1+2 across BOTH vectors in parallel (tid < 128 on sh0,
+ * tid >= 128 on sh1 — zero idle warps, 1 __syncthreads total) and reuses
+ * twiddle roots across both vectors in warp-local Stages 3..8.
+ */
+__device__ __forceinline__ void GPUFFTForward512PairToRegs(
+    double2* sh0, double2* sh1, const double2* __restrict__ root_table, int tid,
+    double2& u0, double2& v0, double2& u1, double2& v1)
+{
+    {
+        double2* const my_sh = (tid < 128) ? sh0 : sh1;
+        const int ltid = tid & 127;
+        const int group = ltid >> 6;
+        const int local = ltid & 63;
+        const int base = group * 256 + local;
+        const double2 a = my_sh[base];
+        const double2 b = my_sh[base + 64];
+        const double2 c = my_sh[base + 128];
+        const double2 d = my_sh[base + 192];
+        if (group == 0) {
+            const double2 a1 = a + c;
+            const double2 c1 = a - c;
+            const double2 b1 = b + d;
+            const double2 d1 = b - d;
+            const double2 d1w = complex_mul_i(d1);
+            my_sh[base] = a1 + b1;
+            my_sh[base + 64] = a1 - b1;
+            my_sh[base + 128] = c1 + d1w;
+            my_sh[base + 192] = c1 - d1w;
+        }
+        else {
+            constexpr double kSqrt1_2 = 0.70710678118654752440084436210485;
+            const double2 cw = complex_mul_i(c);
+            const double2 dw = complex_mul_i(d);
+            const double2 a1 = a + cw;
+            const double2 c1 = a - cw;
+            const double2 b1 = b + dw;
+            const double2 d1 = b - dw;
+            const double2 b1w = {__dmul_rn(__dsub_rn(b1.x, b1.y), kSqrt1_2),
+                                 __dmul_rn(__dadd_rn(b1.x, b1.y), kSqrt1_2)};
+            const double2 d1w = {__dmul_rn(__dsub_rn(-d1.x, d1.y), kSqrt1_2),
+                                 __dmul_rn(__dsub_rn(d1.x, d1.y), kSqrt1_2)};
+            my_sh[base] = a1 + b1w;
+            my_sh[base + 64] = a1 - b1w;
+            my_sh[base + 128] = c1 + d1w;
+            my_sh[base + 192] = c1 - d1w;
+        }
+    }
+    __syncthreads();
+
+    const int addr32 = ((tid >> 5) << 5) + tid;
+    u0 = sh0[addr32];
+    v0 = sh0[addr32 + 32];
+    u1 = sh1[addr32];
+    v1 = sh1[addr32 + 32];
+    {
+        const double2 root = d_const_fft_forward_root_512[tid >> 5];
+        const double2 Vw0 = v0 * root;
+        v0 = u0 - Vw0;
+        u0 = u0 + Vw0;
+        const double2 Vw1 = v1 * root;
+        v1 = u1 - Vw1;
+        u1 = u1 + Vw1;
+    }
+    {
+        const bool upper = (tid & 16) != 0;
+        const double2 pu0 = shfl_xor_d2(u0, 16);
+        const double2 pv0 = shfl_xor_d2(v0, 16);
+        u0 = upper ? pv0 : u0;
+        v0 = upper ? v0 : pu0;
+        const double2 pu1 = shfl_xor_d2(u1, 16);
+        const double2 pv1 = shfl_xor_d2(v1, 16);
+        u1 = upper ? pv1 : u1;
+        v1 = upper ? v1 : pu1;
+    }
+    {
+        const double2 root = d_const_fft_forward_root_512[tid >> 4];
+        const double2 Vw0 = v0 * root;
+        v0 = u0 - Vw0;
+        u0 = u0 + Vw0;
+        const double2 Vw1 = v1 * root;
+        v1 = u1 - Vw1;
+        u1 = u1 + Vw1;
+    }
+    int t_2 = 4;
+#pragma unroll
+    for (int xor_mask = 8; xor_mask >= 1; xor_mask >>= 1) {
+        t_2 -= 1;
+        const bool is_upper = (tid & xor_mask) != 0;
+        const double2 r0 = shfl_xor_d2(is_upper ? u0 : v0, xor_mask);
+        if (is_upper) u0 = r0; else v0 = r0;
+        const double2 r1 = shfl_xor_d2(is_upper ? u1 : v1, xor_mask);
+        if (is_upper) u1 = r1; else v1 = r1;
+        const double2 root = __ldg(&root_table[tid >> t_2]);
+        const double2 Vw0 = v0 * root;
+        v0 = u0 - Vw0;
+        u0 = u0 + Vw0;
+        const double2 Vw1 = v1 * root;
+        v1 = u1 - Vw1;
+        u1 = u1 + Vw1;
+    }
+}
+
+/**
+ * Paired register-handoff inverse GPU-FFT for two independent N/2=512 complex
+ * vectors (256 threads, sh0[512] and sh1[512]).
+ * Reuses twiddle roots across both vectors in warp-local Stages 0..5 and runs
+ * Radix-4 Stages 6+7 across both vectors in parallel with zero idle warps.
+ */
+__device__ __forceinline__ void GPUFFTInverse512PairFromRegs(
+    double2* sh0, double2* sh1, const double2* __restrict__ root_table, int tid,
+    double2 u0, double2 v0, double2 u1, double2 v1,
+    double2& out0_lo, double2& out0_hi, double2& out1_lo, double2& out1_hi)
+{
+    int t_2 = 0;
+    {
+        const double2 root = __ldg(&root_table[tid]);
+        const double2 s0 = u0 + v0;
+        v0 = (u0 - v0) * root;
+        u0 = s0;
+        const double2 s1 = u1 + v1;
+        v1 = (u1 - v1) * root;
+        u1 = s1;
+    }
+#pragma unroll
+    for (int xor_mask = 1; xor_mask <= 8; xor_mask <<= 1) {
+        t_2 += 1;
+        const bool is_upper = (tid & xor_mask) != 0;
+        const double2 r0 = shfl_xor_d2(is_upper ? u0 : v0, xor_mask);
+        if (is_upper) u0 = r0; else v0 = r0;
+        const double2 r1 = shfl_xor_d2(is_upper ? u1 : v1, xor_mask);
+        if (is_upper) u1 = r1; else v1 = r1;
+        const double2 root = __ldg(&root_table[tid >> t_2]);
+        const double2 s0 = u0 + v0;
+        v0 = (u0 - v0) * root;
+        u0 = s0;
+        const double2 s1 = u1 + v1;
+        v1 = (u1 - v1) * root;
+        u1 = s1;
+    }
+    {
+        const bool upper = (tid & 16) != 0;
+        const double2 pu0 = shfl_xor_d2(u0, 16);
+        const double2 pv0 = shfl_xor_d2(v0, 16);
+        u0 = upper ? pv0 : u0;
+        v0 = upper ? v0 : pu0;
+        const double2 pu1 = shfl_xor_d2(u1, 16);
+        const double2 pv1 = shfl_xor_d2(v1, 16);
+        u1 = upper ? pv1 : u1;
+        v1 = upper ? v1 : pu1;
+    }
+    {
+        const double2 root = d_const_fft_inverse_root_512[tid >> 5];
+        const double2 s0 = u0 + v0;
+        v0 = (u0 - v0) * root;
+        u0 = s0;
+        const double2 s1 = u1 + v1;
+        v1 = (u1 - v1) * root;
+        u1 = s1;
+    }
+    const int addr32 = ((tid >> 5) << 5) + tid;
+    sh0[addr32] = u0;
+    sh0[addr32 + 32] = v0;
+    sh1[addr32] = u1;
+    sh1[addr32 + 32] = v1;
+    __syncthreads();
+
+    {
+        double2* const my_sh = (tid < 128) ? sh0 : sh1;
+        const int ltid = tid & 127;
+        const int group = ltid >> 6;
+        const int local = ltid & 63;
+        const int base = group * 256 + local;
+        const double2 a = my_sh[base];
+        const double2 b = my_sh[base + 64];
+        const double2 c = my_sh[base + 128];
+        const double2 d = my_sh[base + 192];
+        if (group == 0) {
+            const double2 t0 = a + b;
+            const double2 t1 = a - b;
+            const double2 t2 = c + d;
+            const double2 t3 = complex_mul_minus_i(c - d);
+            my_sh[base] = t0 + t2;
+            my_sh[base + 128] = t0 - t2;
+            my_sh[base + 64] = t1 + t3;
+            my_sh[base + 192] = t1 - t3;
+        }
+        else {
+            constexpr double kSqrt1_2 = 0.70710678118654752440084436210485;
+            const double2 t0 = a + b;
+            const double2 ab = a - b;
+            const double2 t2 = c + d;
+            const double2 cd = c - d;
+            const double2 t1 = {__dmul_rn(__dadd_rn(ab.x, ab.y), kSqrt1_2),
+                                __dmul_rn(__dsub_rn(ab.y, ab.x), kSqrt1_2)};
+            const double2 t3 = {__dmul_rn(__dsub_rn(cd.y, cd.x), kSqrt1_2),
+                                __dmul_rn(__dsub_rn(-cd.x, cd.y), kSqrt1_2)};
+            my_sh[base] = t0 + t2;
+            my_sh[base + 128] = complex_mul_minus_i(t0 - t2);
+            my_sh[base + 64] = t1 + t3;
+            my_sh[base + 192] = complex_mul_minus_i(t1 - t3);
+        }
+    }
+    __syncthreads();
+
+    const double2 a0 = sh0[tid];
+    const double2 b0 = sh0[tid + 256];
+    out0_lo = a0 + b0;
+    out0_hi = a0 - b0;
+    const double2 a1 = sh1[tid];
+    const double2 b1 = sh1[tid + 256];
+    out1_lo = a1 + b1;
+    out1_hi = a1 - b1;
+}
+
+/**
  * GPU-FFT Forward FFT for N/2=1024 complex elements
  * Uses 512 threads, Cooley-Tukey butterfly, 10 stages (log2(1024)=10)
  *
