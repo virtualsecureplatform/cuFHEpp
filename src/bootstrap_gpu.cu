@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <include/bootstrap_gpu.cuh>
+#include <tfhe/cloudkey.hpp>
 #include <include/cufhe_gpu.cuh>
 #include <include/error_gpu.cuh>
 #include <include/gatebootstrapping_gpu.cuh>
@@ -30,9 +31,12 @@
 #include <include/ntt_small_modulus.cuh>
 #include <include/utils_gpu.cuh>
 #include <limits>
+#include <memory>
+#include <mulfft.hpp>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #if defined(CUFHE_COOPERATIVE_NAND) || defined(CUFHE_COOPERATIVE_FFT_NAND)
@@ -6274,6 +6278,329 @@ bool TryCooperativeFFTMixedGateBatch(
     return true;
 }
 
+// Batched lvl0 TLWE -> lvl2 TRLWE ManyLUT blind rotation for CircuitBootstrapping
+// producing lvl1param gadget rows (num_out = lvl1param::l, Bgbit = lvl1param::Bgbit).
+template <int Groups>
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void CooperativeFFTLvl02ManyLUTBatchKernel(
+    TFHEpp::lvl2param::T* out_base, size_t out_stride,
+    const TFHEpp::lvl0param::T* in_base, size_t in_stride,
+    const double2* bk,
+    CuGPUFFTHandler<TFHEpp::lvl2param::n, 64> ntt,
+    unsigned char* scratch_base)
+{
+    using brP = TFHEpp::lvl02param;
+    using targetP = TFHEpp::lvl2param;
+    using cbOutP = TFHEpp::lvl1param;
+    using T = targetP::T;
+    using DomT = brP::domainP::T;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr uint32_t QUARTER_N = N >> 2;
+    constexpr uint32_t ROWS = BootstrappingTRGSWRows<targetP>;
+    constexpr uint32_t ROWS_PER_GROUP = ROWS / Groups;
+    constexpr size_t TRGSW_SIZE = size_t(ROWS) * (targetP::k + 1) * HALF_N;
+    static_assert(N == 1024 && targetP::k == 2 && brP::domainP::ell == 2 &&
+                  ROWS % Groups == 0 && cbOutP::l == 4);
+
+    auto grid = cg::this_grid();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t group = blockIdx.x % Groups;
+    const uint32_t sample = blockIdx.x / Groups;
+
+    unsigned char* sample_scratch =
+        scratch_base + size_t(sample) * CoopFFTScratchBytes<brP, Groups>();
+    auto* state = reinterpret_cast<T*>(sample_scratch);
+    auto* partial = reinterpret_cast<double2*>(
+        sample_scratch + (targetP::k + 1) * N * sizeof(T));
+    auto* powers = reinterpret_cast<DomT*>(
+        reinterpret_cast<unsigned char*>(partial) +
+        size_t(Groups) * (targetP::k + 1) * HALF_N * sizeof(double2));
+    volatile DomT* power_read = powers;
+
+    extern __shared__ __align__(16) unsigned char dynamic_shared[];
+    auto* sh_fft = reinterpret_cast<double2*>(dynamic_shared);
+    __shared__ DomT lwe[brP::domainP::n + 1];
+
+    if (group == 0) {
+        const DomT* in = in_base + size_t(sample) * in_stride;
+        for (uint32_t i = tid; i <= brP::domainP::n; i += CoopFFTThreads)
+            lwe[i] = in[i];
+        __syncthreads();
+
+        // Exact BRModSwitch<lvl02param, 4> with bitwidth = 2.
+        constexpr uint32_t bitwidth = 2;
+        constexpr uint32_t modulusbit = targetP::nbit + 1;
+        constexpr uint32_t domDigits = std::numeric_limits<DomT>::digits;
+        constexpr DomT roundoffset = DomT{1} << (domDigits - 1 - modulusbit + bitwidth);
+        constexpr uint32_t shift_down = domDigits - modulusbit + bitwidth;
+        constexpr uint32_t shift_up = domDigits - modulusbit;
+
+        __shared__ int64_t sh_corr[CoopFFTThreads];
+        int64_t local_c = 0;
+        for (uint32_t i = tid; i < brP::domainP::n; i += CoopFFTThreads) {
+            const DomT reduced = static_cast<DomT>(
+                (static_cast<DomT>(lwe[i] + roundoffset) >> shift_down) << bitwidth);
+            powers[i] = reduced;
+            const DomT rounded = static_cast<DomT>(reduced << shift_up);
+            local_c += static_cast<int64_t>(
+                static_cast<std::make_signed_t<DomT>>(lwe[i] - rounded));
+        }
+        sh_corr[tid] = local_c;
+        __syncthreads();
+        for (uint32_t stride = CoopFFTThreads >> 1; stride > 0; stride >>= 1) {
+            if (tid < stride) sh_corr[tid] += sh_corr[tid + stride];
+            __syncthreads();
+        }
+        const int64_t total_c = sh_corr[0];
+        const DomT b_adj = static_cast<DomT>(
+            static_cast<int64_t>(lwe[brP::domainP::n]) - total_c / 2 + roundoffset);
+        const uint32_t bar = 2 * N - ((static_cast<uint32_t>(b_adj) >> shift_down) << bitwidth);
+
+        auto cbTv = [](uint32_t idx) -> T {
+            const uint32_t j = idx & 3U;
+            return T{1} << (63U - (j + 1U) * cbOutP::Bgbit);
+        };
+        for (uint32_t i = tid; i < N; i += CoopFFTThreads) {
+            StoreGlobalCoherentT(state + i, T{0});
+            StoreGlobalCoherentT(state + N + i, T{0});
+            T bval;
+            if (bar == 0 || bar == 2 * N) {
+                bval = cbTv(i);
+            } else if (bar < N) {
+                const uint32_t src = (i - bar) & (N - 1);
+                const T v = cbTv(src);
+                bval = (i < bar) ? static_cast<T>(-v) : v;
+            } else {
+                const uint32_t sh = bar - N;
+                const uint32_t src = (i - sh) & (N - 1);
+                const T v = cbTv(src);
+                bval = (i < sh) ? v : static_cast<T>(-v);
+            }
+            StoreGlobalCoherentT(state + 2 * N + i, bval);
+        }
+    }
+    grid.sync();
+
+    constexpr T total_offset =
+        offsetgen<targetP>() +
+        (T{1} << (std::numeric_limits<T>::digits - targetP::l * targetP::Bgbit - 1));
+    constexpr uint32_t mask = targetP::Bg - 1;
+    constexpr int32_t halfbase = targetP::Bg >> 1;
+    constexpr double denorm = 18446744073709551616.0;
+    const double2* const xai_fft = block_xai_fft_lvl02;
+
+    const double2 twist_lo = __ldg(&ntt.twist_[tid]);
+    const double2 twist_hi = __ldg(&ntt.twist_[tid + QUARTER_N]);
+    const double2 untwist_lo = __ldg(&ntt.untwist_[tid]);
+    const double2 untwist_hi = __ldg(&ntt.untwist_[tid + QUARTER_N]);
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0 = power_read[2 * block];
+        const uint32_t a1 = power_read[2 * block + 1];
+        const double2 x0_u = __ldg(&xai_fft[a0 * HALF_N + tid]);
+        const double2 x1_u = __ldg(&xai_fft[a1 * HALF_N + tid]);
+        const double2 x0_v = (a0 & 1U) ? double2{-x0_u.x - 2.0, -x0_u.y} : x0_u;
+        const double2 x1_v = (a1 & 1U) ? double2{-x1_u.x - 2.0, -x1_u.y} : x1_u;
+        const size_t block_bk_base = static_cast<size_t>(block * 2) * TRGSW_SIZE;
+
+        double2 local_u[3] = {{0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}};
+        double2 local_v[3] = {{0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}};
+
+        const uint32_t first_row = group * ROWS_PER_GROUP;
+        const uint32_t component = first_row / targetP::l;
+        const T c0 = LoadGlobalCoherentT(state + component * N + tid) + total_offset;
+        const T c1 = LoadGlobalCoherentT(state + component * N + tid + HALF_N) + total_offset;
+        const T c2 = LoadGlobalCoherentT(state + component * N + tid + QUARTER_N) + total_offset;
+        const T c3 = LoadGlobalCoherentT(state + component * N + tid + QUARTER_N + HALF_N) + total_offset;
+
+#pragma unroll 1
+        for (uint32_t r = 0; r < ROWS_PER_GROUP; ++r) {
+            const uint32_t row = first_row + r;
+            const uint32_t digit = row % targetP::l;
+            const uint32_t shift = 64 - (digit + 1) * targetP::Bgbit;
+            const int32_t d0 = static_cast<int32_t>((c0 >> shift) & mask) - halfbase;
+            const int32_t d1 = static_cast<int32_t>((c1 >> shift) & mask) - halfbase;
+            const int32_t d2 = static_cast<int32_t>((c2 >> shift) & mask) - halfbase;
+            const int32_t d3 = static_cast<int32_t>((c3 >> shift) & mask) - halfbase;
+
+            const double2 tw0 = double2{double(d0), double(d1)} * twist_lo;
+            const double2 tw1 = double2{double(d2), double(d3)} * twist_hi;
+            sh_fft[tid] = tw0 + tw1;
+            sh_fft[tid + QUARTER_N] = tw0 - tw1;
+            __syncthreads();
+
+            double2 reg_u, reg_v;
+            GPUFFTForward512ToRegs(sh_fft, ntt.forward_root_, tid, reg_u, reg_v);
+
+            const double2 u0 = reg_u * x0_u;
+            const double2 u1 = reg_u * x1_u;
+            const double2 v0 = reg_v * x0_v;
+            const double2 v1 = reg_v * x1_v;
+            const size_t row_base0 = block_bk_base + (row * 3) * HALF_N + tid;
+            const size_t row_base1 = row_base0 + TRGSW_SIZE;
+
+#pragma unroll
+            for (int outp = 0; outp < 3; ++outp) {
+                const double2 bk0_u = __ldg(bk + row_base0 + outp * HALF_N);
+                const double2 bk1_u = __ldg(bk + row_base1 + outp * HALF_N);
+                const double2 bk0_v = __ldg(bk + row_base0 + outp * HALF_N + QUARTER_N);
+                const double2 bk1_v = __ldg(bk + row_base1 + outp * HALF_N + QUARTER_N);
+                complex_madd(local_u[outp], u0, bk0_u);
+                complex_madd(local_u[outp], u1, bk1_u);
+                complex_madd(local_v[outp], v0, bk0_v);
+                complex_madd(local_v[outp], v1, bk1_v);
+            }
+            if constexpr (ROWS_PER_GROUP > 1) {
+                if (r + 1 < ROWS_PER_GROUP) __syncthreads();
+            }
+        }
+
+#pragma unroll
+        for (int outp = 0; outp < 3; ++outp) {
+            if constexpr (Groups == 3) {
+                if (outp == group) continue;
+            }
+            const size_t p_idx = (group * 3 + outp) * HALF_N + tid;
+            StoreGlobalCoherentD2(partial + p_idx, local_u[outp]);
+            StoreGlobalCoherentD2(partial + p_idx + QUARTER_N, local_v[outp]);
+        }
+        grid.sync();
+
+        if (group < 3) {
+            double2 sum_u = {0.0, 0.0};
+            double2 sum_v = {0.0, 0.0};
+#pragma unroll
+            for (int src = 0; src < Groups; ++src) {
+                if constexpr (Groups == 3) {
+                    if (src == group) {
+                        sum_u += local_u[group];
+                        sum_v += local_v[group];
+                        continue;
+                    }
+                }
+                const size_t p_idx = (src * 3 + group) * HALF_N + tid;
+                sum_u += LoadGlobalCoherentD2(partial + p_idx);
+                sum_v += LoadGlobalCoherentD2(partial + p_idx + QUARTER_N);
+            }
+            double2 out_lo, out_hi;
+            GPUFFTInverse512FromRegs(sh_fft, ntt.inverse_root_, tid,
+                                     sum_u, sum_v, out_lo, out_hi);
+            const double2 val_lo = out_lo * untwist_lo;
+            const double2 val_hi = out_hi * untwist_hi;
+
+            T s0 = LoadGlobalCoherentT(state + group * N + tid) + double_to_torus64(val_lo.x * denorm);
+            T s1 = LoadGlobalCoherentT(state + group * N + tid + HALF_N) + double_to_torus64(val_lo.y * denorm);
+            T s2 = LoadGlobalCoherentT(state + group * N + tid + QUARTER_N) + double_to_torus64(val_hi.x * denorm);
+            T s3 = LoadGlobalCoherentT(state + group * N + tid + QUARTER_N + HALF_N) + double_to_torus64(val_hi.y * denorm);
+            StoreGlobalCoherentT(state + group * N + tid, s0);
+            StoreGlobalCoherentT(state + group * N + tid + HALF_N, s1);
+            StoreGlobalCoherentT(state + group * N + tid + QUARTER_N, s2);
+            StoreGlobalCoherentT(state + group * N + tid + QUARTER_N + HALF_N, s3);
+        }
+        grid.sync();
+    }
+
+    if (group == 0) {
+        T* out = out_base + size_t(sample) * out_stride;
+        for (uint32_t i = tid; i < 3 * N; i += CoopFFTThreads)
+            out[i] = LoadGlobalCoherentT(state + i);
+    }
+}
+
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void Lvl02ManyLUTBatch1xFFTKernel(
+    TFHEpp::lvl2param::T* out_base, size_t out_stride,
+    const TFHEpp::lvl0param::T* in_base, size_t in_stride,
+    const double2* bk,
+    CuGPUFFTHandler<TFHEpp::lvl2param::n, 64> ntt)
+{
+    using brP = TFHEpp::lvl02param;
+    using targetP = TFHEpp::lvl2param;
+    using cbOutP = TFHEpp::lvl1param;
+    using T = targetP::T;
+    using DomT = brP::domainP::T;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr size_t fft_bytes = HALF_N * sizeof(double2);
+    const uint32_t tid = threadIdx.x;
+
+    extern __shared__ __align__(16) unsigned char dyn_sh[];
+    double2* const sh_fft = reinterpret_cast<double2*>(dyn_sh);
+    T* const trlwe = reinterpret_cast<T*>(dyn_sh + fft_bytes);
+    __shared__ DomT lwe[brP::domainP::n + 1];
+    __shared__ DomT powers[brP::domainP::n];
+
+    const DomT* in = in_base + size_t(blockIdx.x) * in_stride;
+    for (uint32_t i = tid; i <= brP::domainP::n; i += CoopFFTThreads)
+        lwe[i] = in[i];
+    __syncthreads();
+
+    constexpr uint32_t bitwidth = 2;
+    constexpr uint32_t modulusbit = targetP::nbit + 1;
+    constexpr uint32_t domDigits = std::numeric_limits<DomT>::digits;
+    constexpr DomT roundoffset = DomT{1} << (domDigits - 1 - modulusbit + bitwidth);
+    constexpr uint32_t shift_down = domDigits - modulusbit + bitwidth;
+    constexpr uint32_t shift_up = domDigits - modulusbit;
+
+    __shared__ int64_t sh_corr[CoopFFTThreads];
+    int64_t local_c = 0;
+    for (uint32_t i = tid; i < brP::domainP::n; i += CoopFFTThreads) {
+        const DomT reduced = static_cast<DomT>(
+            (static_cast<DomT>(lwe[i] + roundoffset) >> shift_down) << bitwidth);
+        powers[i] = reduced;
+        const DomT rounded = static_cast<DomT>(reduced << shift_up);
+        local_c += static_cast<int64_t>(
+            static_cast<std::make_signed_t<DomT>>(lwe[i] - rounded));
+    }
+    sh_corr[tid] = local_c;
+    __syncthreads();
+    for (uint32_t stride = CoopFFTThreads >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) sh_corr[tid] += sh_corr[tid + stride];
+        __syncthreads();
+    }
+    const int64_t total_c = sh_corr[0];
+    const DomT b_adj = static_cast<DomT>(
+        static_cast<int64_t>(lwe[brP::domainP::n]) - total_c / 2 + roundoffset);
+    const uint32_t bar = 2 * N - ((static_cast<uint32_t>(b_adj) >> shift_down) << bitwidth);
+
+    auto cbTv = [](uint32_t idx) -> T {
+        const uint32_t j = idx & 3U;
+        return T{1} << (63U - (j + 1U) * cbOutP::Bgbit);
+    };
+    for (uint32_t i = tid; i < N; i += CoopFFTThreads) {
+        trlwe[i] = T{0};
+        trlwe[N + i] = T{0};
+        T bval;
+        if (bar == 0 || bar == 2 * N) {
+            bval = cbTv(i);
+        } else if (bar < N) {
+            const uint32_t src = (i - bar) & (N - 1);
+            const T v = cbTv(src);
+            bval = (i < bar) ? static_cast<T>(-v) : v;
+        } else {
+            const uint32_t sh = bar - N;
+            const uint32_t src = (i - sh) & (N - 1);
+            const T v = cbTv(src);
+            bval = (i < sh) ? v : static_cast<T>(-v);
+        }
+        trlwe[2 * N + i] = bval;
+    }
+    __syncthreads();
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0 = powers[2 * block];
+        const uint32_t a1 = powers[2 * block + 1];
+        AccumulateBlockBinary256FFT<brP>(trlwe, sh_fft, block, a0, a1, bk, ntt);
+    }
+
+    T* out = out_base + size_t(blockIdx.x) * out_stride;
+    for (uint32_t i = tid; i < 3 * N; i += CoopFFTThreads)
+        out[i] = trlwe[i];
+}
+
 // Batched lvl0 TLWE -> lvl1 TRLWE blind rotation (RAM refresh).
 template <int Groups>
 __global__ __launch_bounds__(CoopFFTThreads, 2)
@@ -8933,6 +9260,410 @@ void MuxWoSEBootstrapBatch(TFHEpp::lvl1param::T* out, size_t out_stride,
     }
 #endif
     throw std::runtime_error("MuxWoSEBootstrapBatch requires GPU-FFT block-binary build");
+}
+
+namespace {
+std::mutex g_lvl02_init_mutex;
+bool g_lvl02_from_bkfft_initialized = false;
+int g_lvl02_from_bkfft_gpus = 0;
+
+bool g_cb_ks_initialized = false;
+int g_cb_ks_gpus = 0;
+std::vector<TFHEpp::lvl1param::T*> g_subiksk_lvl21_devs;
+std::vector<std::array<TFHEpp::lvl1param::T*, 2>> g_subprivksk_lvl21_devs;
+
+__global__ void CBSubsetIKSLvl21BatchKernel(
+    TFHEpp::lvl1param::T* reduced_out,
+    const TFHEpp::lvl2param::T* trlwe_in,
+    size_t trlwe_stride,
+    const TFHEpp::lvl1param::T* subiksk)
+{
+    using P = TFHEpp::lvl21param;
+    using DomP = TFHEpp::lvl2param;
+    using TgtP = TFHEpp::lvl1param;
+    constexpr uint32_t N = TgtP::n;           // 1024
+    constexpr uint32_t IKS_LEN = DomP::k * DomP::n - TgtP::k * TgtP::n;  // 1024
+    constexpr uint32_t T_STEPS = P::t;        // 8
+    constexpr uint32_t BASEBIT = P::basebit;  // 3
+    constexpr uint32_t HALF_BASE = 1U << (BASEBIT - 1);  // 4
+    constexpr uint64_t MASK = (1ULL << BASEBIT) - 1ULL;  // 7
+    constexpr uint64_t OFFSET = []() constexpr {
+        uint64_t off = 0;
+        for (uint32_t k = 1; k <= T_STEPS; ++k)
+            off += uint64_t(HALF_BASE) << (64U - k * BASEBIT);
+        return off;
+    }();
+    constexpr uint64_t ROUNDOFFSET = 1ULL << (64U - (1U + BASEBIT * T_STEPS));
+    constexpr uint32_t ROW_ELEMS = N + 1;     // 1025
+    constexpr size_t STRIDE_J = size_t(HALF_BASE) * ROW_ELEMS;
+    constexpr size_t STRIDE_I = size_t(T_STEPS) * STRIDE_J;
+
+    const uint32_t half = blockIdx.x & 1U;
+    const uint32_t sr = blockIdx.x >> 1;
+    const uint32_t sample = sr >> 2;
+    const uint32_t row = sr & 3U;
+    const uint32_t tid = threadIdx.x;  // 0..255
+
+    const uint64_t* trlwe = trlwe_in + size_t(sample) * trlwe_stride;
+    const uint64_t* trlwe0 = trlwe;
+    const uint64_t* trlwe1 = trlwe + N;
+    const uint64_t* trlwe2 = trlwe + 2 * N;
+
+    // Stage SampleExtractIndex(trlwe, row)[1024..2047] into shared memory.
+    __shared__ uint64_t sh_a1[IKS_LEN];
+    for (uint32_t i = tid; i < IKS_LEN; i += 256) {
+        const uint64_t v = (i <= row) ? trlwe1[row - i]
+                                      : static_cast<uint64_t>(-trlwe1[N + row - i]);
+        sh_a1[i] = v + OFFSET + ROUNDOFFSET;
+    }
+    __syncthreads();
+
+    const uint32_t e0 = half * 512U + tid;
+    const uint32_t e1 = e0 + 256U;
+    const bool has_b = (half == 1U && tid == 255U);
+
+    auto init_elem = [&](uint32_t e) -> uint32_t {
+        const uint64_t v = (e <= row) ? trlwe0[row - e]
+                                      : static_cast<uint64_t>(-trlwe0[N + row - e]);
+        return static_cast<uint32_t>((v + (1ULL << 31)) >> 32);
+    };
+    uint32_t r0 = init_elem(e0);
+    uint32_t r1 = init_elem(e1);
+    uint32_t rb = 0;
+    if (has_b) {
+        const uint64_t b = trlwe2[row] +
+            (1ULL << (64U - (row + 1U) * TgtP::Bgbit - 1U));
+        rb = static_cast<uint32_t>((b + (1ULL << 31)) >> 32);
+    }
+
+    for (uint32_t i = 0; i < IKS_LEN; ++i) {
+        const uint64_t aibar = sh_a1[i];
+        const size_t base_i = size_t(i) * STRIDE_I;
+#pragma unroll
+        for (uint32_t j = 0; j < T_STEPS; ++j) {
+            const int32_t aij =
+                static_cast<int32_t>((aibar >> (64U - (j + 1U) * BASEBIT)) & MASK) -
+                static_cast<int32_t>(HALF_BASE);
+            if (aij > 0) {
+                const uint32_t* krow = subiksk + base_i + j * STRIDE_J +
+                                       size_t(aij - 1) * ROW_ELEMS;
+                r0 -= __ldg(krow + e0);
+                r1 -= __ldg(krow + e1);
+                if (has_b) rb -= __ldg(krow + N);
+            } else if (aij < 0) {
+                const uint32_t* krow = subiksk + base_i + j * STRIDE_J +
+                                       size_t(-aij - 1) * ROW_ELEMS;
+                r0 += __ldg(krow + e0);
+                r1 += __ldg(krow + e1);
+                if (has_b) rb += __ldg(krow + N);
+            }
+        }
+    }
+
+    uint32_t* out = reduced_out + size_t(sr) * ROW_ELEMS;
+    out[e0] = r0;
+    out[e1] = r1;
+    if (has_b) out[N] = rb;
+}
+
+__global__ void CBSubsetPrivKSLvl21BatchKernel(
+    TFHEpp::lvl1param::T* out_trgsw,
+    size_t out_stride,
+    const TFHEpp::lvl1param::T* reduced_in,
+    const TFHEpp::lvl1param::T* privksk0,
+    const TFHEpp::lvl1param::T* privksk1)
+{
+    using P = TFHEpp::lvl21param;
+    using TgtP = TFHEpp::lvl1param;
+    constexpr uint32_t N = TgtP::n;            // 1024
+    constexpr uint32_t IN_LEN = N + 1;         // 1025
+    constexpr uint32_t T_STEPS = P::t;         // 8
+    constexpr uint32_t BASEBIT = P::basebit;   // 3
+    constexpr uint32_t NUM_DIG = (1U << BASEBIT) - 1U;  // 7
+    constexpr uint32_t MASK = (1U << BASEBIT) - 1U;     // 7
+    constexpr uint32_t PREC_OFFSET = 1U << (32U - (1U + BASEBIT * T_STEPS));
+    constexpr uint32_t VECS_PER_TRLWE = (2U * N) / 4U;  // 512 uint4s
+
+    const uint32_t chunk = blockIdx.x & 3U;    // 0..3 (128 uint4s each)
+    const uint32_t tmp = blockIdx.x >> 2;
+    const uint32_t k = tmp & 1U;               // 0..1
+    const uint32_t sr = tmp >> 1;              // sample * 4 + row
+    const uint32_t sample = sr >> 2;
+    const uint32_t row = sr & 3U;
+    const uint32_t tid = threadIdx.x;          // 0..127
+    const uint32_t vec_idx = chunk * 128U + tid;
+
+    __shared__ uint32_t sh_in[IN_LEN];
+    const uint32_t* in_row = reduced_in + size_t(sr) * IN_LEN;
+    for (uint32_t i = tid; i < IN_LEN; i += 128)
+        sh_in[i] = in_row[i] + PREC_OFFSET;
+    __syncthreads();
+
+    const uint4* pk_base = reinterpret_cast<const uint4*>(k == 0 ? privksk0 : privksk1);
+    uint4 acc{0U, 0U, 0U, 0U};
+
+    for (uint32_t i = 0; i < IN_LEN; ++i) {
+        const uint32_t aibar = sh_in[i];
+        const size_t base_i = size_t(i) * (T_STEPS * NUM_DIG);
+#pragma unroll
+        for (uint32_t j = 0; j < T_STEPS; ++j) {
+            const uint32_t aij = (aibar >> (32U - (j + 1U) * BASEBIT)) & MASK;
+            if (aij != 0U) {
+                const uint4 v = __ldg(
+                    pk_base + (base_i + j * NUM_DIG + (aij - 1U)) * VECS_PER_TRLWE + vec_idx);
+                acc.x -= v.x;
+                acc.y -= v.y;
+                acc.z -= v.z;
+                acc.w -= v.w;
+            }
+        }
+    }
+
+    uint4* dst = reinterpret_cast<uint4*>(
+        out_trgsw + size_t(sample) * out_stride + size_t(row + k * TgtP::l) * (2U * N));
+    dst[vec_idx] = acc;
+}
+}  // namespace
+
+void InitializeLvl02FromBKFFT(
+    const TFHEpp::BootstrappingKeyFFT<TFHEpp::lvl02param>& bkfft, int gpuNum)
+{
+    std::lock_guard<std::mutex> lock(g_lvl02_init_mutex);
+    if (g_lvl02_from_bkfft_initialized) return;
+    InitializeNTThandlers_lvl02(gpuNum);
+#if defined(USE_KEY_BUNDLE) || defined(USE_BLOCK_BINARY)
+    InitializeXaiNTT_lvl02(gpuNum);
+#endif
+    auto bk = std::make_unique<TFHEpp::BootstrappingKey<TFHEpp::lvl02param>>();
+    constexpr size_t n_lwe = TFHEpp::lvl0param::n;
+    constexpr size_t key_diff = TFHEpp::lvl0param::key_value_diff;
+    constexpr size_t rows = BootstrappingTRGSWRows<TFHEpp::lvl2param>;
+    constexpr size_t k1 = TFHEpp::lvl2param::k + 1;
+    const unsigned nthreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> workers;
+    workers.reserve(nthreads);
+    for (unsigned t = 0; t < nthreads; ++t) {
+        const size_t begin = (n_lwe * t) / nthreads;
+        const size_t end = (n_lwe * (t + 1)) / nthreads;
+        workers.emplace_back([&, begin, end] {
+            alignas(64) TFHEpp::PolynomialInFD<TFHEpp::lvl2param> tmp;
+            for (size_t i = begin; i < end; ++i) {
+                for (size_t d = 0; d < key_diff; ++d) {
+                    for (size_t r = 0; r < rows; ++r) {
+                        for (size_t c = 0; c < k1; ++c) {
+                            tmp = bkfft[i][d][r][c];
+                            TFHEpp::TwistFFT<TFHEpp::lvl2param>((*bk)[i][d][r][c], tmp);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+
+    BootstrappingKeyToNTT<TFHEpp::lvl02param>(*bk, gpuNum);
+    cudaSetDevice(0);
+    g_lvl02_from_bkfft_gpus = gpuNum;
+    g_lvl02_from_bkfft_initialized = true;
+}
+
+void CleanUpLvl02()
+{
+    std::lock_guard<std::mutex> lock(g_lvl02_init_mutex);
+    if (!g_lvl02_from_bkfft_initialized) return;
+    DeleteBootstrappingKeyNTT_lvl02(g_lvl02_from_bkfft_gpus);
+#if defined(USE_KEY_BUNDLE) || defined(USE_BLOCK_BINARY)
+    DeleteXaiNTT_lvl02();
+#endif
+    g_lvl02_from_bkfft_gpus = 0;
+    g_lvl02_from_bkfft_initialized = false;
+}
+
+bool InitializeCircuitBootstrapping(const TFHEpp::EvalKey& ek, int gpuNum)
+{
+#if defined(CUFHE_COOPERATIVE_FFT_NAND) && defined(USE_BLOCK_BINARY) && defined(USE_GPU_FFT)
+    const auto& bkfftPtr = std::get<
+        std::shared_ptr<TFHEpp::BootstrappingKeyFFT<TFHEpp::lvl02param>>>(ek.keys);
+    const auto& subikskPtr = std::get<
+        std::shared_ptr<TFHEpp::SubsetKeySwitchingKey<TFHEpp::lvl21param>>>(ek.keys);
+    const auto& privMap = std::get<std::unordered_map<
+        std::string,
+        std::shared_ptr<TFHEpp::SubsetPrivateKeySwitchingKey<TFHEpp::lvl21param>>>>(ek.keys);
+    const auto it0 = privMap.find("subprivksk4cb_0");
+    const auto it1 = privMap.find("subprivksk4cb_1");
+    if (!bkfftPtr || !subikskPtr || it0 == privMap.end() || !it0->second ||
+        it1 == privMap.end() || !it1->second) {
+        return false;
+    }
+
+    InitializeLvl02FromBKFFT(*bkfftPtr, gpuNum);
+
+    std::lock_guard<std::mutex> lock(g_lvl02_init_mutex);
+    if (g_cb_ks_initialized) return true;
+
+    const size_t iksBytes = sizeof(*subikskPtr);
+    const size_t privBytes = sizeof(*it0->second);
+    g_subiksk_lvl21_devs.assign(gpuNum, nullptr);
+    g_subprivksk_lvl21_devs.assign(gpuNum, {nullptr, nullptr});
+
+    std::vector<std::thread> uploaders;
+    uploaders.reserve(gpuNum);
+    for (int g = 0; g < gpuNum; ++g) {
+        uploaders.emplace_back([&, g] {
+            CuSafeCall(cudaSetDevice(g));
+            CuSafeCall(cudaMalloc(&g_subiksk_lvl21_devs[g], iksBytes));
+            CuSafeCall(cudaMalloc(&g_subprivksk_lvl21_devs[g][0], privBytes));
+            CuSafeCall(cudaMalloc(&g_subprivksk_lvl21_devs[g][1], privBytes));
+            CuSafeCall(cudaMemcpy(g_subiksk_lvl21_devs[g], subikskPtr->data(),
+                                  iksBytes, cudaMemcpyHostToDevice));
+            CuSafeCall(cudaMemcpy(g_subprivksk_lvl21_devs[g][0], it0->second->data(),
+                                  privBytes, cudaMemcpyHostToDevice));
+            CuSafeCall(cudaMemcpy(g_subprivksk_lvl21_devs[g][1], it1->second->data(),
+                                  privBytes, cudaMemcpyHostToDevice));
+        });
+    }
+    for (auto& t : uploaders) t.join();
+    cudaSetDevice(0);
+    g_cb_ks_gpus = gpuNum;
+    g_cb_ks_initialized = true;
+    return true;
+#else
+    (void)ek;
+    (void)gpuNum;
+    return false;
+#endif
+}
+
+bool IsCircuitBootstrappingInitialized()
+{
+    return g_cb_ks_initialized;
+}
+
+void CleanUpCircuitBootstrapping()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_lvl02_init_mutex);
+        if (g_cb_ks_initialized) {
+            for (int g = 0; g < g_cb_ks_gpus; ++g) {
+                cudaSetDevice(g);
+                if (g_subiksk_lvl21_devs[g] != nullptr)
+                    cudaFree(g_subiksk_lvl21_devs[g]);
+                if (g_subprivksk_lvl21_devs[g][0] != nullptr)
+                    cudaFree(g_subprivksk_lvl21_devs[g][0]);
+                if (g_subprivksk_lvl21_devs[g][1] != nullptr)
+                    cudaFree(g_subprivksk_lvl21_devs[g][1]);
+            }
+            g_subiksk_lvl21_devs.clear();
+            g_subprivksk_lvl21_devs.clear();
+            g_cb_ks_gpus = 0;
+            g_cb_ks_initialized = false;
+        }
+    }
+    CleanUpLvl02();
+}
+
+void BootstrapTLWE2TRLWELvl02ManyLUTBatch(
+    TFHEpp::lvl2param::T* out, std::size_t out_stride,
+    const TFHEpp::lvl0param::T* in, std::size_t in_stride,
+    uint32_t count, cudaStream_t st, int gpuNum)
+{
+    if (count == 0) return;
+    CuSafeCall(cudaSetDevice(gpuNum));
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<TFHEpp::lvl2param>) {
+        const auto& dev_info = GetCachedDeviceInfo(gpuNum);
+        const cudaDeviceProp& prop = dev_info.prop;
+        if (CooperativeFFTDeviceSupported(prop) &&
+            count <= uint32_t(2 * prop.multiProcessorCount / 3) &&
+            dev_info.mem_pools_supported &&
+            gpuNum < static_cast<int>(cooperative_scratch_pools.size()) &&
+            cooperative_scratch_pools[gpuNum]) {
+            const bool use_nine = count <= uint32_t(prop.multiProcessorCount / 9);
+            const int groups = use_nine ? 9 : 3;
+            const size_t scratch_per_sample = use_nine
+                ? CoopFFTScratchBytes<TFHEpp::lvl02param, 9>()
+                : CoopFFTScratchBytes<TFHEpp::lvl02param, 3>();
+            const void* kernel = use_nine
+                ? reinterpret_cast<const void*>(&CooperativeFFTLvl02ManyLUTBatchKernel<9>)
+                : reinterpret_cast<const void*>(&CooperativeFFTLvl02ManyLUTBatchKernel<3>);
+            constexpr size_t shared_bytes = 16384;
+            ConfigureGateSharedMemory(kernel, shared_bytes, gpuNum);
+            const int active = GetCachedMaxActiveBlocks(kernel, CoopFFTThreads, shared_bytes, gpuNum);
+            if (active > 0 && count <= uint32_t(active * prop.multiProcessorCount / groups)) {
+                unsigned char* workspace = nullptr;
+                CuSafeCall(cudaMallocFromPoolAsync(&workspace,
+                    size_t(count) * scratch_per_sample,
+                    cooperative_scratch_pools[gpuNum], st));
+                const double2* bk = bk_ntts_lvl02[gpuNum];
+                auto ntt = *ntt_handlers_lvl02[gpuNum];
+                void* args[] = {&out, &out_stride, &in, &in_stride, &bk, &ntt, &workspace};
+                const auto launch = cudaLaunchCooperativeKernel(
+                    kernel, dim3(groups * count), dim3(CoopFFTThreads), args,
+                    shared_bytes, st);
+                const auto release = cudaFreeAsync(workspace, st);
+                CuSafeCall(launch);
+                CuSafeCall(release);
+                return;
+            }
+        }
+        constexpr size_t shared_bytes =
+            (TFHEpp::lvl2param::n / 2) * sizeof(double2) +
+            3 * TFHEpp::lvl2param::n * sizeof(TFHEpp::lvl2param::T);
+        ConfigureGateSharedMemory(Lvl02ManyLUTBatch1xFFTKernel, shared_bytes, gpuNum);
+        Lvl02ManyLUTBatch1xFFTKernel<<<count, CoopFFTThreads, shared_bytes, st>>>(
+            out, out_stride, in, in_stride, bk_ntts_lvl02[gpuNum], *ntt_handlers_lvl02[gpuNum]);
+        CuCheckError();
+        return;
+    }
+#endif
+    throw std::runtime_error(
+        "BootstrapTLWE2TRLWELvl02ManyLUTBatch requires GPU-FFT block-binary cuFHEpp");
+}
+
+void CircuitBootstrappingSubsetBatch(
+    TFHEpp::lvl1param::T* out_trgsw, std::size_t out_stride,
+    const TFHEpp::lvl0param::T* in_tlwe, std::size_t in_stride,
+    uint32_t count, cudaStream_t st, int gpuNum)
+{
+    if (count == 0) return;
+    if (!g_cb_ks_initialized || gpuNum >= g_cb_ks_gpus)
+        throw std::runtime_error("CircuitBootstrappingSubsetBatch called before InitializeCircuitBootstrapping");
+    CuSafeCall(cudaSetDevice(gpuNum));
+
+    constexpr size_t trlwe2_elems = (TFHEpp::lvl2param::k + 1) * TFHEpp::lvl2param::n;
+    constexpr size_t reduced_elems = TFHEpp::lvl1param::n + 1;
+    const size_t trlwe2_bytes = size_t(count) * trlwe2_elems * sizeof(TFHEpp::lvl2param::T);
+    const size_t reduced_bytes = size_t(count) * TFHEpp::lvl1param::l * reduced_elems * sizeof(TFHEpp::lvl1param::T);
+
+    TFHEpp::lvl2param::T* d_trlwe2 = nullptr;
+    TFHEpp::lvl1param::T* d_reduced = nullptr;
+    const bool use_pool = gpuNum < static_cast<int>(cooperative_scratch_pools.size()) &&
+                          cooperative_scratch_pools[gpuNum] != nullptr;
+    if (use_pool) {
+        CuSafeCall(cudaMallocFromPoolAsync(&d_trlwe2, trlwe2_bytes,
+                                           cooperative_scratch_pools[gpuNum], st));
+        CuSafeCall(cudaMallocFromPoolAsync(&d_reduced, reduced_bytes,
+                                           cooperative_scratch_pools[gpuNum], st));
+    } else {
+        CuSafeCall(cudaMallocAsync(&d_trlwe2, trlwe2_bytes, st));
+        CuSafeCall(cudaMallocAsync(&d_reduced, reduced_bytes, st));
+    }
+
+    BootstrapTLWE2TRLWELvl02ManyLUTBatch(
+        d_trlwe2, trlwe2_elems, in_tlwe, in_stride, count, st, gpuNum);
+
+    CBSubsetIKSLvl21BatchKernel<<<count * 8U, 256, 0, st>>>(
+        d_reduced, d_trlwe2, trlwe2_elems, g_subiksk_lvl21_devs[gpuNum]);
+    CuCheckError();
+
+    CBSubsetPrivKSLvl21BatchKernel<<<count * 32U, 128, 0, st>>>(
+        out_trgsw, out_stride, d_reduced,
+        g_subprivksk_lvl21_devs[gpuNum][0],
+        g_subprivksk_lvl21_devs[gpuNum][1]);
+    CuCheckError();
+
+    CuSafeCall(cudaFreeAsync(d_trlwe2, st));
+    CuSafeCall(cudaFreeAsync(d_reduced, st));
 }
 
 }  // namespace cufhe

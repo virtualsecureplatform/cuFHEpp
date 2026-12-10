@@ -27,6 +27,10 @@
 
 #include "ntt_small_modulus.cuh"
 
+namespace TFHEpp {
+struct EvalKey;
+}  // namespace TFHEpp
+
 namespace cufhe {
 
 //=============================================================================
@@ -307,5 +311,30 @@ void MuxWoSEBootstrapBatch(TFHEpp::lvl1param::T* out, std::size_t out_stride,
                            const TFHEpp::lvl0param::T* in1, std::size_t in1_stride,
                            const TFHEpp::lvl0param::T* in0, std::size_t in0_stride,
                            uint32_t count, cudaStream_t st, int gpuNum);
+
+// Initialize / clean up lvl02 + lvl21 CircuitBootstrapping GPU state from an
+// existing CPU TFHEpp::EvalKey (e.g., from Iyokan's EvalKey).
+void InitializeLvl02FromBKFFT(
+    const TFHEpp::BootstrappingKeyFFT<TFHEpp::lvl02param>& bkfft, int gpuNum);
+void CleanUpLvl02();
+
+bool InitializeCircuitBootstrapping(const TFHEpp::EvalKey& ek, int gpuNum);
+bool IsCircuitBootstrappingInitialized();
+void CleanUpCircuitBootstrapping();
+
+// Batched lvl0 TLWE -> lvl2 TRLWE ManyLUT blind rotation for CircuitBootstrapping
+// into lvl1param TRGSW (l = lvl1param::l, Bgbit = lvl1param::Bgbit).
+void BootstrapTLWE2TRLWELvl02ManyLUTBatch(
+    TFHEpp::lvl2param::T* out, std::size_t out_stride,
+    const TFHEpp::lvl0param::T* in, std::size_t in_stride,
+    uint32_t count, cudaStream_t st, int gpuNum);
+
+// Full batched GPU CircuitBootstrappingSubset:
+// lvl0 TLWE -> lvl2 ManyLUT BR -> lvl21 SubsetIKS -> lvl21 SubsetPrivKS -> lvl1 TRGSW
+// (out_stride in lvl1param::T elements, >= 8 * 2 * 1024 = 16384).
+void CircuitBootstrappingSubsetBatch(
+    TFHEpp::lvl1param::T* out_trgsw, std::size_t out_stride,
+    const TFHEpp::lvl0param::T* in_tlwe, std::size_t in_stride,
+    uint32_t count, cudaStream_t st, int gpuNum);
 
 }  // namespace cufhe
