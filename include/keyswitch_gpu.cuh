@@ -376,6 +376,137 @@ __device__ __forceinline__ void IdentityKeySwitchPreAddPrepared(
     }
 }
 
+// Runtime-coefficient variant of IdentityKeySwitchPreAddPrepared for
+// heterogeneous binary gate batches. Identical arithmetic and rounding.
+template <class P>
+__device__ __forceinline__ void IdentityKeySwitchPreAddPreparedRuntime(
+    typename P::targetP::T* lwe, const typename P::domainP::T* ina,
+    const typename P::domainP::T* inb, int casign, int cbsign,
+    typename P::domainP::T offset, const typename P::targetP::T* ksk,
+    uint32_t* rows)
+{
+    constexpr uint32_t digits = std::numeric_limits<typename P::domainP::T>::digits;
+    constexpr typename P::domainP::T roundoffset =
+        (P::basebit * P::t) < digits ? 1ULL << (digits - (1 + P::basebit * P::t)) : 0;
+    constexpr auto decompoffset = iksoffsetgen<P>();
+    constexpr uint32_t mask = (1U << P::basebit) - 1;
+    constexpr uint32_t halfbase = 1U << (P::basebit - 1);
+    constexpr int output_size = P::targetP::k * P::targetP::n + 1;
+    constexpr int first = use_subset_key_switch<P> ? output_size - 1 : 0;
+    constexpr int count = P::domainP::k * P::domainP::n - first;
+    static_assert(uint64_t(count) * P::t * halfbase * output_size < (1ULL << 31));
+    const uint32_t tid = threadIdx.x;
+    for (int d = tid; d < count * P::t; d += blockDim.x) {
+        const int j = d / P::t + first, k = d % P::t;
+        const typename P::domainP::T tmp =
+            static_cast<typename P::domainP::T>(casign) * ina[j] +
+            static_cast<typename P::domainP::T>(cbsign) * inb[j] +
+            decompoffset + roundoffset;
+        const int val = int((tmp >> (digits - (k + 1) * P::basebit)) & mask) - int(halfbase);
+        rows[d] = val == 0 ? UINT32_MAX :
+            uint32_t((d * halfbase + abs(val) - 1) * output_size) |
+            (val < 0 ? 0x80000000U : 0U);
+    }
+    __syncthreads();
+    for (int i = tid; i < output_size; i += blockDim.x) {
+        KeySwitchAccumulator<P> res = 0;
+        if (i == output_size - 1) {
+            const typename P::domainP::T added =
+                static_cast<typename P::domainP::T>(casign) * ina[P::domainP::k * P::domainP::n] +
+                static_cast<typename P::domainP::T>(cbsign) * inb[P::domainP::k * P::domainP::n] +
+                offset;
+            res = KeySwitchTorusConvert<P>(added);
+        } else if constexpr (use_subset_key_switch<P>) {
+            const typename P::domainP::T added =
+                static_cast<typename P::domainP::T>(casign) * ina[i] +
+                static_cast<typename P::domainP::T>(cbsign) * inb[i];
+            res = KeySwitchTorusConvert<P>(added);
+        }
+        for (int key_index = 0; key_index < count; ++key_index) {
+#pragma unroll
+            for (int k = 0; k < P::t; ++k) {
+                const uint32_t row = rows[key_index * P::t + k];
+                if (row != UINT32_MAX) {
+                    const auto value = __ldg(ksk + (row & 0x7fffffffU) + i);
+                    res = row & 0x80000000U ? res + value : res - value;
+                }
+            }
+        }
+        lwe[i] = res;
+    }
+}
+
+template <class P>
+__device__ inline void IdentityKeySwitchPreAddRuntime(
+    typename P::targetP::T* const lwe, const typename P::domainP::T* const ina,
+    const typename P::domainP::T* const inb, int casign, int cbsign,
+    typename P::domainP::T offset, const typename P::targetP::T* const ksk)
+{
+    constexpr uint domain_digit =
+        std::numeric_limits<typename P::domainP::T>::digits;
+    constexpr typename P::domainP::T roundoffset =
+        (P::basebit * P::t) < domain_digit
+            ? 1ULL << (domain_digit - (1 + P::basebit * P::t))
+            : 0;
+    constexpr typename P::domainP::T decompoffset = iksoffsetgen<P>();
+    constexpr typename P::domainP::T mask = (1ULL << P::basebit) - 1;
+    constexpr typename P::domainP::T halfbase = 1ULL << (P::basebit - 1);
+    const uint32_t tid = ThisThreadRankInBlock();
+    const uint32_t bdim = ThisBlockSize();
+    for (int i = tid; i <= P::targetP::k * P::targetP::n; i += bdim) {
+        KeySwitchAccumulator<P> res = 0;
+        if (i == P::targetP::k * P::targetP::n) {
+            const typename P::domainP::T added =
+                static_cast<typename P::domainP::T>(casign) * ina[P::domainP::k * P::domainP::n] +
+                static_cast<typename P::domainP::T>(cbsign) * inb[P::domainP::k * P::domainP::n] +
+                offset;
+            res = KeySwitchTorusConvert<P>(added);
+        } else if constexpr (use_subset_key_switch<P>) {
+            const typename P::domainP::T added =
+                static_cast<typename P::domainP::T>(casign) * ina[i] +
+                static_cast<typename P::domainP::T>(cbsign) * inb[i];
+            res = KeySwitchTorusConvert<P>(added);
+        }
+        constexpr int first_switched =
+            use_subset_key_switch<P> ? P::targetP::k * P::targetP::n : 0;
+        constexpr int switched_count =
+            P::domainP::k * P::domainP::n - first_switched;
+        for (int key_index = 0; key_index < switched_count; key_index++) {
+            const int j = first_switched + key_index;
+            const typename P::domainP::T tmp =
+                static_cast<typename P::domainP::T>(casign) * ina[j] +
+                static_cast<typename P::domainP::T>(cbsign) * inb[j] +
+                decompoffset + roundoffset;
+            for (int k = 0; k < P::t; k++) {
+                const int32_t val =
+                    ((tmp >>
+                      (std::numeric_limits<typename P::domainP::T>::digits -
+                       (k + 1) * P::basebit)) &
+                     mask) -
+                    halfbase;
+                constexpr int numbase = 1 << (P::basebit - 1);
+                if (val > 0)
+                    res -= __ldg(
+                        &ksk[key_index * (P::t * numbase *
+                                          (P::targetP::k * P::targetP::n + 1)) +
+                             k * (numbase *
+                                  (P::targetP::k * P::targetP::n + 1)) +
+                             (val - 1) * (P::targetP::k * P::targetP::n + 1) +
+                             i]);
+                else if (val < 0)
+                    res += __ldg(
+                        &ksk[key_index * (P::t * numbase *
+                                          (P::targetP::k * P::targetP::n + 1)) +
+                             k * (numbase *
+                                  (P::targetP::k * P::targetP::n + 1)) +
+                             (-val - 1) * (P::targetP::k * P::targetP::n + 1) +
+                             i]);
+            }
+        }
+        lwe[i] = res;
+    }
+}
+
 // Compact signed row numbers for the existing lvl20 key layout.
 // All CTA threads must participate. rows needs count * P::t uint16_t words
 // disjoint from inputs, output and key; a caller barrier is required before

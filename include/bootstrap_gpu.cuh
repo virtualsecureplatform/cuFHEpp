@@ -238,4 +238,74 @@ void NMuxBootstrap(typename brP::targetP::T* const out,
                    const typename iksP::domainP::T* const in0,
                    const cudaStream_t st, const int gpuNum);
 
+// Heterogeneous indexed logic-gate batching for homomorphic circuit evaluation.
+// Supports all 10 binary gates plus MUX/NMUX in a single grid launch, using
+// cooperative multi-CTA dispatch for narrow critical-path waves and 2-BR-per-CTA
+// BSK reuse (Batch2x) for wider waves and MUX/NMUX gates.
+enum class GateOpKind : uint8_t {
+    AND = 0,
+    NAND = 1,
+    ANDYN = 2,
+    ANDNY = 3,
+    OR = 4,
+    NOR = 5,
+    ORYN = 6,
+    ORNY = 7,
+    XOR = 8,
+    XNOR = 9,
+    MUX = 10,
+    NMUX = 11,
+};
+
+struct IndexedGateOp {
+    uint32_t out_idx;
+    uint32_t in0_idx;
+    uint32_t in1_idx;
+    uint32_t in2_idx;  // Used by MUX/NMUX: in0=select, in1=whenTrue, in2=whenFalse.
+    uint8_t kind;      // GateOpKind
+    uint8_t pad[3];
+};
+
+struct IndexedNotOp {
+    uint32_t out_idx;
+    uint32_t in_idx;
+};
+
+// Public BR-to-IKS order (lvl0 I/O): ops[0..num_binary-1] must be binary gates
+// (AND..XNOR) and ops[num_binary..num_binary+num_mux-1] must be MUX/NMUX.
+// ops resides in device memory on gpuNum.
+template <class brP, typename brP::targetP::T μ, class iksP>
+void MixedGateBootstrapBatch(
+    typename iksP::targetP::T* wire_out, std::size_t out_stride,
+    const typename brP::domainP::T* wire_in, std::size_t in_stride,
+    const IndexedGateOp* d_ops, uint32_t num_binary, uint32_t num_mux,
+    cudaStream_t st, int gpuNum);
+
+// Raw IKS-to-BR order (lvl1 I/O): same contract for Tangor's native circuit path.
+template <class iksP, class brP, typename brP::targetP::T μ>
+void MixedGateBootstrapBatch(
+    typename brP::targetP::T* wire_out, std::size_t out_stride,
+    const typename iksP::domainP::T* wire_in, std::size_t in_stride,
+    const IndexedGateOp* d_ops, uint32_t num_binary, uint32_t num_mux,
+    cudaStream_t st, int gpuNum);
+
+template <class P>
+void NotBootstrapBatch(typename P::T* wire_out, std::size_t out_stride,
+                       const typename P::T* wire_in, std::size_t in_stride,
+                       const IndexedNotOp* d_ops, uint32_t count,
+                       cudaStream_t st, int gpuNum);
+
+// Batched TLWE(lvl0) -> TRLWE(lvl1) blind rotation for RAM cell refreshes.
+void BootstrapTLWE2TRLWEBatch(TFHEpp::lvl1param::T* out, std::size_t out_stride,
+                              const TFHEpp::lvl0param::T* in, std::size_t in_stride,
+                              TFHEpp::lvl1param::T mu, uint32_t count,
+                              cudaStream_t st, int gpuNum);
+
+// Batched HomMUXwoSE: lvl0 (inc, in1, in0) -> lvl1 TRLWE without sample extract.
+void MuxWoSEBootstrapBatch(TFHEpp::lvl1param::T* out, std::size_t out_stride,
+                           const TFHEpp::lvl0param::T* inc, std::size_t inc_stride,
+                           const TFHEpp::lvl0param::T* in1, std::size_t in1_stride,
+                           const TFHEpp::lvl0param::T* in0, std::size_t in0_stride,
+                           uint32_t count, cudaStream_t st, int gpuNum);
+
 }  // namespace cufhe

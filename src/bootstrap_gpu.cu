@@ -5221,10 +5221,16 @@ void InitializeCooperativeScratchPools(int gpu_count)
         cudaMemPool_t pool = nullptr;
         CuSafeCall(cudaMemPoolCreate(&pool, &properties));
         const uint64_t max_scratch = std::max(
-            uint64_t(2 * prop.multiProcessorCount / 9) *
-                CoopFFTScratchBytes<TFHEpp::lvl02param, 9>(),
-            uint64_t(2 * prop.multiProcessorCount / 3) *
-                CoopFFTScratchBytes<TFHEpp::lvl02param, 3>());
+            std::max(
+                uint64_t(2 * prop.multiProcessorCount / 9) *
+                    CoopFFTScratchBytes<TFHEpp::lvl02param, 9>(),
+                uint64_t(2 * prop.multiProcessorCount / 3) *
+                    CoopFFTScratchBytes<TFHEpp::lvl02param, 3>()),
+            std::max(
+                uint64_t(2 * prop.multiProcessorCount / 8) *
+                    CoopFFTScratchBytes<TFHEpp::lvl01param, 8>(),
+                uint64_t(2 * prop.multiProcessorCount / 4) *
+                    CoopFFTScratchBytes<TFHEpp::lvl01param, 4>()));
         void* priming = nullptr;
         CuSafeCall(cudaMallocFromPoolAsync(&priming, max_scratch, pool, nullptr));
         CuSafeCall(cudaStreamSynchronize(nullptr));
@@ -5355,6 +5361,1496 @@ bool TryPaired2xFFTNandBatch(
             bk, ksk, ntt);
     CuCheckError();
     return true;
+}
+
+template <class DomP>
+__device__ __forceinline__ void DecodeBinaryGateCoeffs(
+    uint8_t kind, int& ca, int& cb, typename DomP::T& offset)
+{
+    using T = typename DomP::T;
+    constexpr T mu = DomP::μ;
+    switch (static_cast<GateOpKind>(kind)) {
+    case GateOpKind::AND:   ca =  1; cb =  1; offset = static_cast<T>(-mu); break;
+    case GateOpKind::NAND:  ca = -1; cb = -1; offset = mu; break;
+    case GateOpKind::ANDYN: ca =  1; cb = -1; offset = static_cast<T>(-mu); break;
+    case GateOpKind::ANDNY: ca = -1; cb =  1; offset = static_cast<T>(-mu); break;
+    case GateOpKind::OR:    ca =  1; cb =  1; offset = mu; break;
+    case GateOpKind::NOR:   ca = -1; cb = -1; offset = static_cast<T>(-mu); break;
+    case GateOpKind::ORYN:  ca =  1; cb = -1; offset = mu; break;
+    case GateOpKind::ORNY:  ca = -1; cb =  1; offset = mu; break;
+    case GateOpKind::XOR:   ca =  2; cb =  2; offset = static_cast<T>(2 * mu); break;
+    case GateOpKind::XNOR:  ca = -2; cb = -2; offset = static_cast<T>(-2 * mu); break;
+    default:                ca = -1; cb = -1; offset = mu; break;
+    }
+}
+
+template <class brP, class iksP, bool Public>
+__device__ __forceinline__ void PrepareMixedLwe(
+    typename brP::domainP::T* lwe,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in0,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in1,
+    int ca, int cb,
+    std::conditional_t<Public, typename brP::domainP::T, typename iksP::domainP::T> offset,
+    const typename iksP::targetP::T* ksk,
+    void* scratch_rows)
+{
+    const uint32_t tid = threadIdx.x;
+    if constexpr (Public) {
+        using DomT = typename brP::domainP::T;
+        const DomT ca_t = static_cast<DomT>(ca);
+        const DomT cb_t = static_cast<DomT>(cb);
+        for (uint32_t i = tid; i <= brP::domainP::n; i += CoopFFTThreads) {
+            lwe[i] = ca_t * in0[i] + cb_t * in1[i] +
+                     (i == brP::domainP::n ? offset : DomT{0});
+        }
+    } else {
+        constexpr int first =
+            use_subset_key_switch<iksP> ? (iksP::targetP::k * iksP::targetP::n) : 0;
+        constexpr int count = iksP::domainP::k * iksP::domainP::n - first;
+        constexpr size_t fft_bytes = (brP::targetP::n / 2) * sizeof(double2);
+        if constexpr (sizeof(typename iksP::domainP::T) == 4 &&
+                      size_t(count) * iksP::t * sizeof(uint32_t) <= fft_bytes) {
+            IdentityKeySwitchPreAddPreparedRuntime<iksP>(
+                lwe, in0, in1, ca, cb, offset, ksk,
+                reinterpret_cast<uint32_t*>(scratch_rows));
+        } else {
+            IdentityKeySwitchPreAddRuntime<iksP>(
+                lwe, in0, in1, ca, cb, offset, ksk);
+        }
+    }
+}
+
+// Cooperative multi-CTA GPU-FFT mixed binary + MUX/NMUX gate batch kernel.
+// ops[0..num_binary-1] are binary gates; ops[num_binary..num_binary+num_mux-1]
+// are MUX/NMUX gates (each mapped to 2 adjacent blind-rotation samples).
+template <class brP, class iksP, bool Public, int Groups>
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void CooperativeFFTMixedGateBatchKernel(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_out,
+    size_t out_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_in,
+    size_t in_stride,
+    const IndexedGateOp* ops,
+    uint32_t num_binary,
+    const double2* bk,
+    const typename iksP::targetP::T* ksk,
+    CuGPUFFTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8> ntt,
+    unsigned char* scratch_base)
+{
+    using targetP = typename brP::targetP;
+    using T = typename targetP::T;
+    using DomT = typename brP::domainP::T;
+    using PreP = std::conditional_t<Public, typename brP::domainP, typename iksP::domainP>;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr uint32_t QUARTER_N = N >> 2;
+    constexpr uint32_t ROWS = BootstrappingTRGSWRows<targetP>;
+    constexpr uint32_t ROWS_PER_GROUP = ROWS / Groups;
+    constexpr size_t TRGSW_SIZE = size_t(ROWS) * (targetP::k + 1) * HALF_N;
+    static_assert(N == 1024 && brP::domainP::ell == 2 && ROWS % Groups == 0);
+
+    auto grid = cg::this_grid();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t group = blockIdx.x % Groups;
+    const uint32_t sample = blockIdx.x / Groups;
+    const bool is_mux_sample = sample >= num_binary;
+    const uint32_t op_idx = is_mux_sample
+        ? (num_binary + ((sample - num_binary) >> 1))
+        : sample;
+    const uint32_t mux_branch = is_mux_sample ? ((sample - num_binary) & 1U) : 0U;
+
+    const size_t sample_stride = CoopFFTScratchBytes<brP, Groups>();
+    unsigned char* sample_scratch = scratch_base + size_t(sample) * sample_stride;
+    auto* state = reinterpret_cast<T*>(sample_scratch);
+    auto* partial = reinterpret_cast<double2*>(
+        sample_scratch + (targetP::k + 1) * N * sizeof(T));
+    auto* powers = reinterpret_cast<DomT*>(
+        reinterpret_cast<unsigned char*>(partial) +
+        size_t(Groups) * (targetP::k + 1) * HALF_N * sizeof(double2));
+    volatile DomT* power_read = powers;
+
+    extern __shared__ __align__(16) unsigned char dynamic_shared[];
+    auto* sh_fft = reinterpret_cast<double2*>(dynamic_shared);
+    __shared__ DomT lwe[brP::domainP::n + 1];
+
+    const IndexedGateOp op = ops[op_idx];
+
+    if (group == 0) {
+        int ca, cb;
+        typename PreP::T off;
+        uint32_t idx_a, idx_b;
+        if (!is_mux_sample) {
+            DecodeBinaryGateCoeffs<PreP>(op.kind, ca, cb, off);
+            idx_a = op.in0_idx;
+            idx_b = op.in1_idx;
+        } else if (mux_branch == 0) {
+            ca = 1; cb = 1; off = static_cast<typename PreP::T>(-PreP::μ);
+            idx_a = op.in0_idx;
+            idx_b = op.in1_idx;
+        } else {
+            ca = -1; cb = 1; off = static_cast<typename PreP::T>(-PreP::μ);
+            idx_a = op.in0_idx;
+            idx_b = op.in2_idx;
+        }
+        PrepareMixedLwe<brP, iksP, Public>(
+            lwe, wire_in + size_t(idx_a) * in_stride,
+            wire_in + size_t(idx_b) * in_stride, ca, cb, off, ksk, dynamic_shared);
+        __syncthreads();
+        const auto correction = BlockBinaryModSwitchCorrection<brP>(lwe);
+        constexpr DomT roundoffset =
+            DomT{1} << (std::numeric_limits<DomT>::digits - 2 - targetP::nbit);
+        const DomT corrected =
+            lwe[brP::domainP::n] - correction / 2 + roundoffset;
+        const uint32_t bar = 2 * N - modSwitchFromTorus<brP>(corrected);
+        for (uint32_t i = tid; i < N; i += CoopFFTThreads) {
+#pragma unroll
+            for (int comp = 0; comp < targetP::k; ++comp)
+                StoreGlobalCoherentT(state + comp * N + i, T{0});
+            const T bval = (bar == 2 * N)
+                               ? targetP::μ
+                               : (((i < (bar & (N - 1))) ^ (bar >> targetP::nbit))
+                                      ? static_cast<T>(-targetP::μ)
+                                      : targetP::μ);
+            StoreGlobalCoherentT(state + targetP::k * N + i, bval);
+        }
+        for (int i = tid; i < brP::domainP::n; i += CoopFFTThreads)
+            powers[i] = modSwitchFromTorus<brP>(lwe[i] + roundoffset);
+    }
+    grid.sync();
+
+    constexpr T total_offset =
+        offsetgen<targetP>() +
+        (T{1} << (std::numeric_limits<T>::digits - targetP::l * targetP::Bgbit - 1));
+    constexpr uint32_t mask = targetP::Bg - 1;
+    constexpr int32_t halfbase = targetP::Bg >> 1;
+    constexpr double denorm =
+        sizeof(T) == 4 ? 4294967296.0 : 18446744073709551616.0;
+    const double2* const xai_fft =
+        sizeof(T) == 4 ? block_xai_fft : block_xai_fft_lvl02;
+
+    const double2 twist_lo = __ldg(&ntt.twist_[tid]);
+    const double2 twist_hi = __ldg(&ntt.twist_[tid + QUARTER_N]);
+    const double2 untwist_lo = __ldg(&ntt.untwist_[tid]);
+    const double2 untwist_hi = __ldg(&ntt.untwist_[tid + QUARTER_N]);
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0 = power_read[2 * block];
+        const uint32_t a1 = power_read[2 * block + 1];
+        const double2 x0_u = __ldg(&xai_fft[a0 * HALF_N + tid]);
+        const double2 x1_u = __ldg(&xai_fft[a1 * HALF_N + tid]);
+        const double2 x0_v = (a0 & 1U) ? double2{-x0_u.x - 2.0, -x0_u.y} : x0_u;
+        const double2 x1_v = (a1 & 1U) ? double2{-x1_u.x - 2.0, -x1_u.y} : x1_u;
+        const size_t block_bk_base = static_cast<size_t>(block * 2) * TRGSW_SIZE;
+
+        double2 local_u[targetP::k + 1];
+        double2 local_v[targetP::k + 1];
+#pragma unroll
+        for (int outp = 0; outp <= targetP::k; ++outp) {
+            local_u[outp] = {0.0, 0.0};
+            local_v[outp] = {0.0, 0.0};
+        }
+
+        const uint32_t first_row = group * ROWS_PER_GROUP;
+        const uint32_t component = first_row / targetP::l;
+        const T c0 = LoadGlobalCoherentT(state + component * N + tid) + total_offset;
+        const T c1 = LoadGlobalCoherentT(state + component * N + tid + HALF_N) + total_offset;
+        const T c2 = LoadGlobalCoherentT(state + component * N + tid + QUARTER_N) + total_offset;
+        const T c3 = LoadGlobalCoherentT(state + component * N + tid + QUARTER_N + HALF_N) + total_offset;
+
+#pragma unroll 1
+        for (uint32_t r = 0; r < ROWS_PER_GROUP; ++r) {
+            const uint32_t row = first_row + r;
+            const uint32_t digit = row % targetP::l;
+            const uint32_t shift =
+                std::numeric_limits<T>::digits - (digit + 1) * targetP::Bgbit;
+            const int32_t d0 = static_cast<int32_t>((c0 >> shift) & mask) - halfbase;
+            const int32_t d1 = static_cast<int32_t>((c1 >> shift) & mask) - halfbase;
+            const int32_t d2 = static_cast<int32_t>((c2 >> shift) & mask) - halfbase;
+            const int32_t d3 = static_cast<int32_t>((c3 >> shift) & mask) - halfbase;
+
+            const double2 tw0 = double2{double(d0), double(d1)} * twist_lo;
+            const double2 tw1 = double2{double(d2), double(d3)} * twist_hi;
+            sh_fft[tid] = tw0 + tw1;
+            sh_fft[tid + QUARTER_N] = tw0 - tw1;
+            __syncthreads();
+
+            double2 reg_u, reg_v;
+            GPUFFTForward512ToRegs(sh_fft, ntt.forward_root_, tid, reg_u, reg_v);
+
+            const double2 u0 = reg_u * x0_u;
+            const double2 u1 = reg_u * x1_u;
+            const size_t row_base0 =
+                block_bk_base + (row * (targetP::k + 1)) * HALF_N + tid;
+            const size_t row_base1 = row_base0 + TRGSW_SIZE;
+
+            double2 bk0_u[targetP::k + 1], bk1_u[targetP::k + 1];
+#pragma unroll
+            for (int outp = 0; outp <= targetP::k; ++outp) {
+                bk0_u[outp] = __ldg(bk + row_base0 + outp * HALF_N);
+                bk1_u[outp] = __ldg(bk + row_base1 + outp * HALF_N);
+            }
+            const double2 v0 = reg_v * x0_v;
+            const double2 v1 = reg_v * x1_v;
+            double2 bk0_v[targetP::k + 1], bk1_v[targetP::k + 1];
+#pragma unroll
+            for (int outp = 0; outp <= targetP::k; ++outp) {
+                bk0_v[outp] = __ldg(bk + row_base0 + outp * HALF_N + QUARTER_N);
+                bk1_v[outp] = __ldg(bk + row_base1 + outp * HALF_N + QUARTER_N);
+            }
+#pragma unroll
+            for (int outp = 0; outp <= targetP::k; ++outp) {
+                complex_madd(local_u[outp], u0, bk0_u[outp]);
+                complex_madd(local_u[outp], u1, bk1_u[outp]);
+                complex_madd(local_v[outp], v0, bk0_v[outp]);
+                complex_madd(local_v[outp], v1, bk1_v[outp]);
+            }
+            if constexpr (ROWS_PER_GROUP > 1) {
+                if (r + 1 < ROWS_PER_GROUP) __syncthreads();
+            }
+        }
+
+#pragma unroll
+        for (int outp = 0; outp <= targetP::k; ++outp) {
+            if constexpr (Groups == targetP::k + 1) {
+                if (outp == group) continue;
+            }
+            const size_t p_idx = (group * (targetP::k + 1) + outp) * HALF_N + tid;
+            StoreGlobalCoherentD2(partial + p_idx, local_u[outp]);
+            StoreGlobalCoherentD2(partial + p_idx + QUARTER_N, local_v[outp]);
+        }
+        grid.sync();
+
+        if (group <= targetP::k) {
+            double2 sum_u = {0.0, 0.0};
+            double2 sum_v = {0.0, 0.0};
+#pragma unroll
+            for (int src = 0; src < Groups; ++src) {
+                if constexpr (Groups == targetP::k + 1) {
+                    if (src == group) {
+                        sum_u += local_u[group];
+                        sum_v += local_v[group];
+                        continue;
+                    }
+                }
+                const size_t p_idx = (src * (targetP::k + 1) + group) * HALF_N + tid;
+                sum_u += LoadGlobalCoherentD2(partial + p_idx);
+                sum_v += LoadGlobalCoherentD2(partial + p_idx + QUARTER_N);
+            }
+
+            double2 out_lo, out_hi;
+            GPUFFTInverse512FromRegs(sh_fft, ntt.inverse_root_, tid,
+                                     sum_u, sum_v, out_lo, out_hi);
+            const double2 val_lo = out_lo * untwist_lo;
+            const double2 val_hi = out_hi * untwist_hi;
+
+            T s0 = LoadGlobalCoherentT(state + group * N + tid);
+            T s1 = LoadGlobalCoherentT(state + group * N + tid + HALF_N);
+            T s2 = LoadGlobalCoherentT(state + group * N + tid + QUARTER_N);
+            T s3 = LoadGlobalCoherentT(state + group * N + tid + QUARTER_N + HALF_N);
+            if constexpr (sizeof(T) == 4) {
+                s0 += static_cast<T>(static_cast<int32_t>(llrint(val_lo.x * denorm)));
+                s1 += static_cast<T>(static_cast<int32_t>(llrint(val_lo.y * denorm)));
+                s2 += static_cast<T>(static_cast<int32_t>(llrint(val_hi.x * denorm)));
+                s3 += static_cast<T>(static_cast<int32_t>(llrint(val_hi.y * denorm)));
+            } else {
+                s0 += static_cast<T>(double_to_torus64(val_lo.x * denorm));
+                s1 += static_cast<T>(double_to_torus64(val_lo.y * denorm));
+                s2 += static_cast<T>(double_to_torus64(val_hi.x * denorm));
+                s3 += static_cast<T>(double_to_torus64(val_hi.y * denorm));
+            }
+            StoreGlobalCoherentT(state + group * N + tid, s0);
+            StoreGlobalCoherentT(state + group * N + tid + HALF_N, s1);
+            StoreGlobalCoherentT(state + group * N + tid + QUARTER_N, s2);
+            StoreGlobalCoherentT(state + group * N + tid + QUARTER_N + HALF_N, s3);
+        }
+        grid.sync();
+    }
+
+    if (group == 0 && (!is_mux_sample || mux_branch == 0)) {
+        auto* work_t = reinterpret_cast<T*>(dynamic_shared);
+        if (!is_mux_sample) {
+            for (uint32_t i = tid; i < (targetP::k + 1) * N; i += CoopFFTThreads)
+                work_t[i] = LoadGlobalCoherentT(state + i);
+        } else {
+            const auto* state1 = reinterpret_cast<const T*>(sample_scratch + sample_stride);
+            const bool is_nmux = static_cast<GateOpKind>(op.kind) == GateOpKind::NMUX;
+            if (!is_nmux) {
+                for (uint32_t i = tid; i < (targetP::k + 1) * N; i += CoopFFTThreads)
+                    work_t[i] = LoadGlobalCoherentT(state + i) + LoadGlobalCoherentT(state1 + i);
+                if (tid == 0) work_t[targetP::k * N] += targetP::μ;
+            } else {
+                for (uint32_t i = tid; i < (targetP::k + 1) * N; i += CoopFFTThreads)
+                    work_t[i] = -LoadGlobalCoherentT(state + i) - LoadGlobalCoherentT(state1 + i);
+                if (tid == 0) work_t[targetP::k * N] -= targetP::μ;
+            }
+        }
+        __syncthreads();
+        auto* out_ptr = wire_out + size_t(op.out_idx) * out_stride;
+        if constexpr (Public) {
+            if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param>) {
+                KeySwitchPrepared16<iksP, CoopFFTThreads, true>(
+                    out_ptr, work_t, ksk, reinterpret_cast<uint16_t*>(dynamic_shared));
+            } else {
+                KeySwitchPrepared32<iksP, CoopFFTThreads, true>(
+                    out_ptr, work_t, ksk, reinterpret_cast<uint32_t*>(dynamic_shared));
+            }
+        } else {
+            __SampleExtractIndex__<targetP, 0>(out_ptr, work_t);
+        }
+    }
+}
+
+// 2-BR-per-CTA GPU-FFT pure binary gate batch kernel (2 heterogeneous binary gates per CTA).
+template <class brP, class iksP, bool Public>
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void BinaryGateBatch2xFFTKernel(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_out,
+    size_t out_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_in,
+    size_t in_stride,
+    const IndexedGateOp* ops,
+    uint32_t num_binary,
+    const double2* bk,
+    const typename iksP::targetP::T* ksk,
+    CuGPUFFTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8> ntt)
+{
+    using targetP = typename brP::targetP;
+    using T = typename targetP::T;
+    using DomainT = typename brP::domainP::T;
+    using PreP = std::conditional_t<Public, typename brP::domainP, typename iksP::domainP>;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr size_t trlwe_elems = (targetP::k + 1) * N;
+    constexpr size_t fft_bytes = HALF_N * sizeof(double2);
+    constexpr size_t trlwe_bytes = trlwe_elems * sizeof(T);
+
+    extern __shared__ __align__(16) unsigned char dyn_sh[];
+    double2* const sh_fft = reinterpret_cast<double2*>(dyn_sh);
+    T* const trlwe0 = reinterpret_cast<T*>(dyn_sh + fft_bytes);
+    T* const trlwe1 = reinterpret_cast<T*>(dyn_sh + fft_bytes + trlwe_bytes);
+    __shared__ DomainT lwe0[brP::domainP::n + 1];
+    __shared__ DomainT lwe1[brP::domainP::n + 1];
+    __shared__ uint32_t sh_out0;
+    __shared__ uint32_t sh_out1;
+    __shared__ uint32_t sh_has_second;
+
+    const uint32_t idx0 = blockIdx.x * 2;
+    const uint32_t idx1 = idx0 + 1;
+    const bool has_second = idx1 < num_binary;
+    const IndexedGateOp op0 = ops[idx0];
+    const IndexedGateOp op1 = has_second ? ops[idx1] : op0;
+    if (threadIdx.x == 0) {
+        sh_out0 = op0.out_idx;
+        sh_out1 = op1.out_idx;
+        sh_has_second = has_second ? 1u : 0u;
+    }
+
+    {
+        int ca0, cb0;
+        typename PreP::T off0;
+        DecodeBinaryGateCoeffs<PreP>(op0.kind, ca0, cb0, off0);
+        PrepareMixedLwe<brP, iksP, Public>(
+            lwe0, wire_in + size_t(op0.in0_idx) * in_stride,
+            wire_in + size_t(op0.in1_idx) * in_stride,
+            ca0, cb0, off0, ksk, dyn_sh);
+        __syncthreads();
+        int ca1, cb1;
+        typename PreP::T off1;
+        DecodeBinaryGateCoeffs<PreP>(op1.kind, ca1, cb1, off1);
+        PrepareMixedLwe<brP, iksP, Public>(
+            lwe1, wire_in + size_t(op1.in0_idx) * in_stride,
+            wire_in + size_t(op1.in1_idx) * in_stride,
+            ca1, cb1, off1, ksk, dyn_sh);
+    }
+    __syncthreads();
+
+    constexpr DomainT ms_roundoffset = DomainT{1} <<
+        (std::numeric_limits<DomainT>::digits - 2 - targetP::nbit);
+    {
+        const auto corr0 = BlockBinaryModSwitchCorrection<brP>(lwe0);
+        const uint32_t bar0 = 2 * N - modSwitchFromTorus<brP>(
+            lwe0[brP::domainP::n] - corr0 / 2 + ms_roundoffset);
+        RotatedTestVector<targetP>(trlwe0, bar0, targetP::μ);
+        const auto corr1 = BlockBinaryModSwitchCorrection<brP>(lwe1);
+        const uint32_t bar1 = 2 * N - modSwitchFromTorus<brP>(
+            lwe1[brP::domainP::n] - corr1 / 2 + ms_roundoffset);
+        RotatedTestVector<targetP>(trlwe1, bar1, targetP::μ);
+    }
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0_g0 = modSwitchFromTorus<brP>(lwe0[2 * block] + ms_roundoffset);
+        const uint32_t a1_g0 = modSwitchFromTorus<brP>(lwe0[2 * block + 1] + ms_roundoffset);
+        const uint32_t a0_g1 = modSwitchFromTorus<brP>(lwe1[2 * block] + ms_roundoffset);
+        const uint32_t a1_g1 = modSwitchFromTorus<brP>(lwe1[2 * block + 1] + ms_roundoffset);
+        AccumulateBlockBinary256FFT2x<brP>(
+            trlwe0, trlwe1, sh_fft, block,
+            a0_g0, a1_g0, a0_g1, a1_g1, bk, ntt);
+    }
+
+    if constexpr (Public) {
+        const uint32_t outs[2] = {sh_out0, sh_out1};
+        T* const trlwes[2] = {trlwe0, trlwe1};
+        const int n_out = sh_has_second ? 2 : 1;
+#pragma unroll 1
+        for (int s = 0; s < n_out; ++s) {
+            if (s == 1) __syncthreads();
+            auto* out_s = wire_out + size_t(outs[s]) * out_stride;
+            if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param>) {
+                KeySwitchPrepared16<iksP, CoopFFTThreads, true>(
+                    out_s, trlwes[s], ksk, reinterpret_cast<uint16_t*>(dyn_sh));
+            } else {
+                KeySwitchPrepared32<iksP, CoopFFTThreads, true>(
+                    out_s, trlwes[s], ksk, reinterpret_cast<uint32_t*>(dyn_sh));
+            }
+        }
+    } else {
+        __SampleExtractIndex__<targetP, 0>(wire_out + size_t(sh_out0) * out_stride, trlwe0);
+        if (sh_has_second) {
+            __SampleExtractIndex__<targetP, 0>(
+                wire_out + size_t(sh_out1) * out_stride, trlwe1);
+        }
+    }
+}
+
+// 2-BR-per-CTA GPU-FFT pure MUX/NMUX gate batch kernel (1 MUX/NMUX per CTA sharing BSK).
+template <class brP, class iksP, bool Public>
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void MuxGateBatch2xFFTKernel(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_out,
+    size_t out_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_in,
+    size_t in_stride,
+    const IndexedGateOp* mux_ops,
+    const double2* bk,
+    const typename iksP::targetP::T* ksk,
+    CuGPUFFTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8> ntt)
+{
+    using targetP = typename brP::targetP;
+    using T = typename targetP::T;
+    using DomainT = typename brP::domainP::T;
+    using PreP = std::conditional_t<Public, typename brP::domainP, typename iksP::domainP>;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr size_t trlwe_elems = (targetP::k + 1) * N;
+    constexpr size_t fft_bytes = HALF_N * sizeof(double2);
+    constexpr size_t trlwe_bytes = trlwe_elems * sizeof(T);
+    const uint32_t tid = threadIdx.x;
+
+    extern __shared__ __align__(16) unsigned char dyn_sh[];
+    double2* const sh_fft = reinterpret_cast<double2*>(dyn_sh);
+    T* const trlwe0 = reinterpret_cast<T*>(dyn_sh + fft_bytes);
+    T* const trlwe1 = reinterpret_cast<T*>(dyn_sh + fft_bytes + trlwe_bytes);
+    __shared__ DomainT lwe0[brP::domainP::n + 1];
+    __shared__ DomainT lwe1[brP::domainP::n + 1];
+    __shared__ uint32_t sh_out0;
+    __shared__ uint32_t sh_is_nmux;
+
+    {
+        const IndexedGateOp op = mux_ops[blockIdx.x];
+        if (tid == 0) {
+            sh_out0 = op.out_idx;
+            sh_is_nmux = (static_cast<GateOpKind>(op.kind) == GateOpKind::NMUX) ? 1u : 0u;
+        }
+        PrepareMixedLwe<brP, iksP, Public>(
+            lwe0, wire_in + size_t(op.in0_idx) * in_stride,
+            wire_in + size_t(op.in1_idx) * in_stride,
+            1, 1, static_cast<typename PreP::T>(-PreP::μ), ksk, dyn_sh);
+        __syncthreads();
+        PrepareMixedLwe<brP, iksP, Public>(
+            lwe1, wire_in + size_t(op.in0_idx) * in_stride,
+            wire_in + size_t(op.in2_idx) * in_stride,
+            -1, 1, static_cast<typename PreP::T>(-PreP::μ), ksk, dyn_sh);
+    }
+    __syncthreads();
+
+    constexpr DomainT ms_roundoffset = DomainT{1} <<
+        (std::numeric_limits<DomainT>::digits - 2 - targetP::nbit);
+    {
+        const auto corr0 = BlockBinaryModSwitchCorrection<brP>(lwe0);
+        const uint32_t bar0 = 2 * N - modSwitchFromTorus<brP>(
+            lwe0[brP::domainP::n] - corr0 / 2 + ms_roundoffset);
+        RotatedTestVector<targetP>(trlwe0, bar0, targetP::μ);
+        const auto corr1 = BlockBinaryModSwitchCorrection<brP>(lwe1);
+        const uint32_t bar1 = 2 * N - modSwitchFromTorus<brP>(
+            lwe1[brP::domainP::n] - corr1 / 2 + ms_roundoffset);
+        RotatedTestVector<targetP>(trlwe1, bar1, targetP::μ);
+    }
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0_g0 = modSwitchFromTorus<brP>(lwe0[2 * block] + ms_roundoffset);
+        const uint32_t a1_g0 = modSwitchFromTorus<brP>(lwe0[2 * block + 1] + ms_roundoffset);
+        const uint32_t a0_g1 = modSwitchFromTorus<brP>(lwe1[2 * block] + ms_roundoffset);
+        const uint32_t a1_g1 = modSwitchFromTorus<brP>(lwe1[2 * block + 1] + ms_roundoffset);
+        AccumulateBlockBinary256FFT2x<brP>(
+            trlwe0, trlwe1, sh_fft, block,
+            a0_g0, a1_g0, a0_g1, a1_g1, bk, ntt);
+    }
+
+    if (!sh_is_nmux) {
+        for (uint32_t i = tid; i < trlwe_elems; i += CoopFFTThreads)
+            trlwe0[i] += trlwe1[i];
+        if (tid == 0) trlwe0[targetP::k * N] += targetP::μ;
+    } else {
+        for (uint32_t i = tid; i < trlwe_elems; i += CoopFFTThreads)
+            trlwe0[i] = -trlwe0[i] - trlwe1[i];
+        if (tid == 0) trlwe0[targetP::k * N] -= targetP::μ;
+    }
+    __syncthreads();
+    auto* out0 = wire_out + size_t(sh_out0) * out_stride;
+    if constexpr (Public) {
+        if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param>) {
+            KeySwitchPrepared16<iksP, CoopFFTThreads, true>(
+                out0, trlwe0, ksk, reinterpret_cast<uint16_t*>(dyn_sh));
+        } else {
+            KeySwitchPrepared32<iksP, CoopFFTThreads, true>(
+                out0, trlwe0, ksk, reinterpret_cast<uint32_t*>(dyn_sh));
+        }
+    } else {
+        __SampleExtractIndex__<targetP, 0>(out0, trlwe0);
+    }
+}
+
+// 2-BR-per-CTA GPU-FFT mixed binary + MUX/NMUX gate batch kernel.
+// Blocks [0..num_mux-1] each evaluate one MUX/NMUX (both branches sharing BSK);
+// blocks [num_mux..] each evaluate a pair of heterogeneous binary gates sharing BSK.
+template <class brP, class iksP, bool Public>
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void MixedGateBatch2xFFTKernel(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_out,
+    size_t out_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_in,
+    size_t in_stride,
+    const IndexedGateOp* ops,
+    uint32_t num_binary,
+    uint32_t num_mux,
+    const double2* bk,
+    const typename iksP::targetP::T* ksk,
+    CuGPUFFTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8> ntt)
+{
+    using targetP = typename brP::targetP;
+    using T = typename targetP::T;
+    using DomainT = typename brP::domainP::T;
+    using PreP = std::conditional_t<Public, typename brP::domainP, typename iksP::domainP>;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr size_t trlwe_elems = (targetP::k + 1) * N;
+    constexpr size_t fft_bytes = HALF_N * sizeof(double2);
+    constexpr size_t trlwe_bytes = trlwe_elems * sizeof(T);
+
+    const uint32_t tid = threadIdx.x;
+    const bool is_mux = blockIdx.x < num_mux;
+
+    extern __shared__ __align__(16) unsigned char dyn_sh[];
+    double2* const sh_fft = reinterpret_cast<double2*>(dyn_sh);
+    T* const trlwe0 = reinterpret_cast<T*>(dyn_sh + fft_bytes);
+    T* const trlwe1 = reinterpret_cast<T*>(dyn_sh + fft_bytes + trlwe_bytes);
+    __shared__ DomainT lwe0[brP::domainP::n + 1];
+    __shared__ DomainT lwe1[brP::domainP::n + 1];
+    __shared__ uint32_t sh_out0;
+    __shared__ uint32_t sh_out1;
+    __shared__ uint32_t sh_flags;  // bit 0: has_second, bit 1: is_nmux
+
+    if (is_mux) {
+        const IndexedGateOp op0 = ops[num_binary + blockIdx.x];
+        if (tid == 0) {
+            sh_out0 = op0.out_idx;
+            sh_out1 = op0.out_idx;
+            sh_flags = (static_cast<GateOpKind>(op0.kind) == GateOpKind::NMUX) ? 2u : 0u;
+        }
+        PrepareMixedLwe<brP, iksP, Public>(
+            lwe0, wire_in + size_t(op0.in0_idx) * in_stride,
+            wire_in + size_t(op0.in1_idx) * in_stride,
+            1, 1, static_cast<typename PreP::T>(-PreP::μ), ksk, dyn_sh);
+        __syncthreads();
+        PrepareMixedLwe<brP, iksP, Public>(
+            lwe1, wire_in + size_t(op0.in0_idx) * in_stride,
+            wire_in + size_t(op0.in2_idx) * in_stride,
+            -1, 1, static_cast<typename PreP::T>(-PreP::μ), ksk, dyn_sh);
+    } else {
+        const uint32_t pair = blockIdx.x - num_mux;
+        const uint32_t idx0 = pair * 2;
+        const uint32_t idx1 = idx0 + 1;
+        const bool has_second = idx1 < num_binary;
+        const IndexedGateOp op0 = ops[idx0];
+        const IndexedGateOp op1 = has_second ? ops[idx1] : op0;
+        if (tid == 0) {
+            sh_out0 = op0.out_idx;
+            sh_out1 = op1.out_idx;
+            sh_flags = has_second ? 1u : 0u;
+        }
+        int ca0, cb0;
+        typename PreP::T off0;
+        DecodeBinaryGateCoeffs<PreP>(op0.kind, ca0, cb0, off0);
+        PrepareMixedLwe<brP, iksP, Public>(
+            lwe0, wire_in + size_t(op0.in0_idx) * in_stride,
+            wire_in + size_t(op0.in1_idx) * in_stride,
+            ca0, cb0, off0, ksk, dyn_sh);
+        __syncthreads();
+        int ca1, cb1;
+        typename PreP::T off1;
+        DecodeBinaryGateCoeffs<PreP>(op1.kind, ca1, cb1, off1);
+        PrepareMixedLwe<brP, iksP, Public>(
+            lwe1, wire_in + size_t(op1.in0_idx) * in_stride,
+            wire_in + size_t(op1.in1_idx) * in_stride,
+            ca1, cb1, off1, ksk, dyn_sh);
+    }
+    __syncthreads();
+
+    constexpr DomainT ms_roundoffset = DomainT{1} <<
+        (std::numeric_limits<DomainT>::digits - 2 - targetP::nbit);
+    {
+        const auto corr0 = BlockBinaryModSwitchCorrection<brP>(lwe0);
+        const uint32_t bar0 = 2 * N - modSwitchFromTorus<brP>(
+            lwe0[brP::domainP::n] - corr0 / 2 + ms_roundoffset);
+        RotatedTestVector<targetP>(trlwe0, bar0, targetP::μ);
+        const auto corr1 = BlockBinaryModSwitchCorrection<brP>(lwe1);
+        const uint32_t bar1 = 2 * N - modSwitchFromTorus<brP>(
+            lwe1[brP::domainP::n] - corr1 / 2 + ms_roundoffset);
+        RotatedTestVector<targetP>(trlwe1, bar1, targetP::μ);
+    }
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0_g0 = modSwitchFromTorus<brP>(lwe0[2 * block] + ms_roundoffset);
+        const uint32_t a1_g0 = modSwitchFromTorus<brP>(lwe0[2 * block + 1] + ms_roundoffset);
+        const uint32_t a0_g1 = modSwitchFromTorus<brP>(lwe1[2 * block] + ms_roundoffset);
+        const uint32_t a1_g1 = modSwitchFromTorus<brP>(lwe1[2 * block + 1] + ms_roundoffset);
+        AccumulateBlockBinary256FFT2x<brP>(
+            trlwe0, trlwe1, sh_fft, block,
+            a0_g0, a1_g0, a0_g1, a1_g1, bk, ntt);
+    }
+
+    if (is_mux) {
+        if ((sh_flags & 2u) == 0u) {
+            for (uint32_t i = tid; i < trlwe_elems; i += CoopFFTThreads)
+                trlwe0[i] += trlwe1[i];
+            if (tid == 0) trlwe0[targetP::k * N] += targetP::μ;
+        } else {
+            for (uint32_t i = tid; i < trlwe_elems; i += CoopFFTThreads)
+                trlwe0[i] = -trlwe0[i] - trlwe1[i];
+            if (tid == 0) trlwe0[targetP::k * N] -= targetP::μ;
+        }
+        __syncthreads();
+    }
+
+    if constexpr (Public) {
+        const uint32_t outs[2] = {sh_out0, sh_out1};
+        T* const trlwes[2] = {trlwe0, trlwe1};
+        const int n_out = (!is_mux && (sh_flags & 1u)) ? 2 : 1;
+#pragma unroll 1
+        for (int s = 0; s < n_out; ++s) {
+            if (s == 1) __syncthreads();
+            auto* out_s = wire_out + size_t(outs[s]) * out_stride;
+            if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param>) {
+                KeySwitchPrepared16<iksP, CoopFFTThreads, true>(
+                    out_s, trlwes[s], ksk, reinterpret_cast<uint16_t*>(dyn_sh));
+            } else {
+                KeySwitchPrepared32<iksP, CoopFFTThreads, true>(
+                    out_s, trlwes[s], ksk, reinterpret_cast<uint32_t*>(dyn_sh));
+            }
+        }
+    } else {
+        __SampleExtractIndex__<targetP, 0>(wire_out + size_t(sh_out0) * out_stride, trlwe0);
+        if (!is_mux && (sh_flags & 1u)) {
+            __SampleExtractIndex__<targetP, 0>(
+                wire_out + size_t(sh_out1) * out_stride, trlwe1);
+        }
+    }
+}
+
+// 1-gate-per-CTA 256-thread GPU-FFT heterogeneous binary gate batch kernel.
+// Optimal on A100 for medium binary-only batches (28..108 gates, <= 1 SM wave).
+template <class brP, class iksP, bool Public>
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void BinaryGateBatch1xFFTKernel(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_out,
+    size_t out_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_in,
+    size_t in_stride,
+    const IndexedGateOp* ops,
+    const double2* bk,
+    const typename iksP::targetP::T* ksk,
+    CuGPUFFTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8> ntt)
+{
+    using targetP = typename brP::targetP;
+    using T = typename targetP::T;
+    using DomainT = typename brP::domainP::T;
+    using PreP = std::conditional_t<Public, typename brP::domainP, typename iksP::domainP>;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr size_t fft_bytes = HALF_N * sizeof(double2);
+
+    extern __shared__ __align__(16) unsigned char dyn_sh[];
+    double2* const sh_fft = reinterpret_cast<double2*>(dyn_sh);
+    T* const trlwe = reinterpret_cast<T*>(dyn_sh + fft_bytes);
+    __shared__ DomainT lwe[brP::domainP::n + 1];
+
+    const IndexedGateOp op = ops[blockIdx.x];
+    int ca, cb;
+    typename PreP::T off;
+    DecodeBinaryGateCoeffs<PreP>(op.kind, ca, cb, off);
+    PrepareMixedLwe<brP, iksP, Public>(
+        lwe, wire_in + size_t(op.in0_idx) * in_stride,
+        wire_in + size_t(op.in1_idx) * in_stride,
+        ca, cb, off, ksk, dyn_sh);
+    __syncthreads();
+
+    constexpr DomainT ms_roundoffset = DomainT{1} <<
+        (std::numeric_limits<DomainT>::digits - 2 - targetP::nbit);
+    const auto corr = BlockBinaryModSwitchCorrection<brP>(lwe);
+    const uint32_t bar = 2 * N - modSwitchFromTorus<brP>(
+        lwe[brP::domainP::n] - corr / 2 + ms_roundoffset);
+    RotatedTestVector<targetP>(trlwe, bar, targetP::μ);
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0 = modSwitchFromTorus<brP>(lwe[2 * block] + ms_roundoffset);
+        const uint32_t a1 = modSwitchFromTorus<brP>(lwe[2 * block + 1] + ms_roundoffset);
+        AccumulateBlockBinary256FFT<brP>(trlwe, sh_fft, block, a0, a1, bk, ntt);
+    }
+
+    auto* out = wire_out + size_t(op.out_idx) * out_stride;
+    if constexpr (Public) {
+        if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param>) {
+            KeySwitchPrepared16<iksP, CoopFFTThreads, true>(
+                out, trlwe, ksk, reinterpret_cast<uint16_t*>(dyn_sh));
+        } else {
+            KeySwitchPrepared32<iksP, CoopFFTThreads, true>(
+                out, trlwe, ksk, reinterpret_cast<uint32_t*>(dyn_sh));
+        }
+    } else {
+        __SampleExtractIndex__<targetP, 0>(out, trlwe);
+    }
+}
+
+// Scalar fused-2x-BR MUX / NMUX kernel: runs both blind rotations simultaneously
+// in one CTA sharing every BSK load. Safe for any in-place output aliasing.
+template <class brP, class iksP, bool Public, bool Negated>
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void ScalarMux2xFFTKernel(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* out,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* inc,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in1,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* in0,
+    const double2* bk,
+    const typename iksP::targetP::T* ksk,
+    CuGPUFFTHandler<brP::targetP::n, sizeof(typename brP::targetP::T) * 8> ntt)
+{
+    using targetP = typename brP::targetP;
+    using T = typename targetP::T;
+    using DomainT = typename brP::domainP::T;
+    using PreP = std::conditional_t<Public, typename brP::domainP, typename iksP::domainP>;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr size_t trlwe_elems = (targetP::k + 1) * N;
+    constexpr size_t fft_bytes = HALF_N * sizeof(double2);
+    constexpr size_t trlwe_bytes = trlwe_elems * sizeof(T);
+    const uint32_t tid = threadIdx.x;
+
+    extern __shared__ __align__(16) unsigned char dyn_sh[];
+    double2* const sh_fft = reinterpret_cast<double2*>(dyn_sh);
+    T* const trlwe0 = reinterpret_cast<T*>(dyn_sh + fft_bytes);
+    T* const trlwe1 = reinterpret_cast<T*>(dyn_sh + fft_bytes + trlwe_bytes);
+    __shared__ DomainT lwe0[brP::domainP::n + 1];
+    __shared__ DomainT lwe1[brP::domainP::n + 1];
+
+    PrepareMixedLwe<brP, iksP, Public>(
+        lwe0, inc, in1, 1, 1, static_cast<typename PreP::T>(-PreP::μ), ksk, dyn_sh);
+    __syncthreads();
+    PrepareMixedLwe<brP, iksP, Public>(
+        lwe1, inc, in0, -1, 1, static_cast<typename PreP::T>(-PreP::μ), ksk, dyn_sh);
+    __syncthreads();
+
+    constexpr DomainT ms_roundoffset = DomainT{1} <<
+        (std::numeric_limits<DomainT>::digits - 2 - targetP::nbit);
+    const auto corr0 = BlockBinaryModSwitchCorrection<brP>(lwe0);
+    const uint32_t bar0 = 2 * N - modSwitchFromTorus<brP>(
+        lwe0[brP::domainP::n] - corr0 / 2 + ms_roundoffset);
+    RotatedTestVector<targetP>(trlwe0, bar0, targetP::μ);
+    const auto corr1 = BlockBinaryModSwitchCorrection<brP>(lwe1);
+    const uint32_t bar1 = 2 * N - modSwitchFromTorus<brP>(
+        lwe1[brP::domainP::n] - corr1 / 2 + ms_roundoffset);
+    RotatedTestVector<targetP>(trlwe1, bar1, targetP::μ);
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0_g0 = modSwitchFromTorus<brP>(lwe0[2 * block] + ms_roundoffset);
+        const uint32_t a1_g0 = modSwitchFromTorus<brP>(lwe0[2 * block + 1] + ms_roundoffset);
+        const uint32_t a0_g1 = modSwitchFromTorus<brP>(lwe1[2 * block] + ms_roundoffset);
+        const uint32_t a1_g1 = modSwitchFromTorus<brP>(lwe1[2 * block + 1] + ms_roundoffset);
+        AccumulateBlockBinary256FFT2x<brP>(
+            trlwe0, trlwe1, sh_fft, block,
+            a0_g0, a1_g0, a0_g1, a1_g1, bk, ntt);
+    }
+
+    if constexpr (!Negated) {
+        for (uint32_t i = tid; i < trlwe_elems; i += CoopFFTThreads)
+            trlwe0[i] += trlwe1[i];
+        if (tid == 0) trlwe0[targetP::k * N] += targetP::μ;
+    } else {
+        for (uint32_t i = tid; i < trlwe_elems; i += CoopFFTThreads)
+            trlwe0[i] = -trlwe0[i] - trlwe1[i];
+        if (tid == 0) trlwe0[targetP::k * N] -= targetP::μ;
+    }
+    __syncthreads();
+    if constexpr (Public) {
+        if constexpr (std::is_same_v<iksP, TFHEpp::lvl20param>) {
+            KeySwitchPrepared16<iksP, CoopFFTThreads, true>(
+                out, trlwe0, ksk, reinterpret_cast<uint16_t*>(dyn_sh));
+        } else {
+            KeySwitchPrepared32<iksP, CoopFFTThreads, true>(
+                out, trlwe0, ksk, reinterpret_cast<uint32_t*>(dyn_sh));
+        }
+    } else {
+        __SampleExtractIndex__<targetP, 0>(out, trlwe0);
+    }
+}
+
+template <class brP, class iksP, bool Public>
+bool TryCooperativeFFTMixedGateBatch(
+    std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_out,
+    size_t out_stride,
+    const std::conditional_t<Public, typename brP::domainP::T, typename brP::targetP::T>* wire_in,
+    size_t in_stride,
+    const IndexedGateOp* d_ops, uint32_t num_binary, uint32_t num_mux,
+    cudaStream_t stream, int gpu)
+{
+    constexpr bool is_lvl02 = std::is_same_v<brP, TFHEpp::lvl02param>;
+    constexpr int HighGroups = is_lvl02 ? 9 : 8;
+    constexpr int LowGroups = is_lvl02 ? 3 : 4;
+    const uint32_t total_br = num_binary + 2 * num_mux;
+    if (total_br == 0) return true;
+    const auto& dev_info = GetCachedDeviceInfo(gpu);
+    const cudaDeviceProp& prop = dev_info.prop;
+    if (!CooperativeFFTDeviceSupported(prop)) return false;
+    const uint32_t max_br = is_lvl02
+        ? uint32_t(2 * prop.multiProcessorCount / LowGroups)
+        : uint32_t(prop.multiProcessorCount / LowGroups);
+    if (total_br > max_br) return false;
+    if (!dev_info.mem_pools_supported ||
+        gpu >= static_cast<int>(cooperative_scratch_pools.size()) ||
+        !cooperative_scratch_pools[gpu])
+        return false;
+
+    const bool use_high = total_br <= uint32_t(prop.multiProcessorCount / HighGroups);
+    const int groups = use_high ? HighGroups : LowGroups;
+    const size_t scratch_per_sample = use_high
+        ? CoopFFTScratchBytes<brP, HighGroups>()
+        : CoopFFTScratchBytes<brP, LowGroups>();
+    const void* kernel = use_high
+        ? reinterpret_cast<const void*>(
+              &CooperativeFFTMixedGateBatchKernel<brP, iksP, Public, HighGroups>)
+        : reinterpret_cast<const void*>(
+              &CooperativeFFTMixedGateBatchKernel<brP, iksP, Public, LowGroups>);
+    constexpr size_t shared_bytes = is_lvl02 ? 32768 : 16384;
+    ConfigureGateSharedMemory(kernel, shared_bytes, gpu);
+    const int active =
+        GetCachedMaxActiveBlocks(kernel, CoopFFTThreads, shared_bytes, gpu);
+    if (active == 0 || total_br > uint32_t(active * prop.multiProcessorCount / groups))
+        return false;
+
+    unsigned char* workspace = nullptr;
+    CuSafeCall(cudaMallocFromPoolAsync(&workspace,
+        size_t(total_br) * scratch_per_sample,
+        cooperative_scratch_pools[gpu], stream));
+    const double2* bk = is_lvl02 ? bk_ntts_lvl02[gpu] : bk_ntts[gpu];
+    const typename iksP::targetP::T* ksk =
+        is_lvl02 ? ksk_devs_lvl20[gpu] : ksk_devs[gpu];
+    auto ntt = [&]() {
+        if constexpr (is_lvl02) return *ntt_handlers_lvl02[gpu];
+        else return *ntt_handlers[gpu];
+    }();
+    void* args[] = {&wire_out, &out_stride, &wire_in, &in_stride,
+                    &d_ops, &num_binary, &bk, &ksk, &ntt, &workspace};
+    const auto launch = cudaLaunchCooperativeKernel(
+        kernel, dim3(groups * total_br), dim3(CoopFFTThreads), args,
+        shared_bytes, stream);
+    const auto release = cudaFreeAsync(workspace, stream);
+    CuSafeCall(launch);
+    CuSafeCall(release);
+    return true;
+}
+
+// Batched lvl0 TLWE -> lvl1 TRLWE blind rotation (RAM refresh).
+template <int Groups>
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void CooperativeFFTBootstrapTLWE2TRLWEBatchKernel(
+    TFHEpp::lvl1param::T* out_base, size_t out_stride,
+    const TFHEpp::lvl0param::T* in_base, size_t in_stride,
+    TFHEpp::lvl1param::T mu,
+    const double2* bk,
+    CuGPUFFTHandler<TFHEpp::lvl1param::n, 32> ntt,
+    unsigned char* scratch_base)
+{
+    using brP = TFHEpp::lvl01param;
+    using targetP = TFHEpp::lvl1param;
+    using T = targetP::T;
+    using DomT = brP::domainP::T;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr uint32_t QUARTER_N = N >> 2;
+    constexpr uint32_t ROWS = BootstrappingTRGSWRows<targetP>;
+    constexpr uint32_t ROWS_PER_GROUP = ROWS / Groups;
+    constexpr size_t TRGSW_SIZE = size_t(ROWS) * (targetP::k + 1) * HALF_N;
+
+    auto grid = cg::this_grid();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t group = blockIdx.x % Groups;
+    const uint32_t sample = blockIdx.x / Groups;
+
+    unsigned char* sample_scratch =
+        scratch_base + size_t(sample) * CoopFFTScratchBytes<brP, Groups>();
+    auto* state = reinterpret_cast<T*>(sample_scratch);
+    auto* partial = reinterpret_cast<double2*>(
+        sample_scratch + (targetP::k + 1) * N * sizeof(T));
+    auto* powers = reinterpret_cast<DomT*>(
+        reinterpret_cast<unsigned char*>(partial) +
+        size_t(Groups) * (targetP::k + 1) * HALF_N * sizeof(double2));
+    volatile DomT* power_read = powers;
+
+    extern __shared__ __align__(16) unsigned char dynamic_shared[];
+    auto* sh_fft = reinterpret_cast<double2*>(dynamic_shared);
+    __shared__ DomT lwe[brP::domainP::n + 1];
+
+    if (group == 0) {
+        const DomT* in = in_base + size_t(sample) * in_stride;
+        for (uint32_t i = tid; i <= brP::domainP::n; i += CoopFFTThreads)
+            lwe[i] = in[i];
+        __syncthreads();
+        const auto correction = BlockBinaryModSwitchCorrection<brP>(lwe);
+        constexpr DomT roundoffset =
+            DomT{1} << (std::numeric_limits<DomT>::digits - 2 - targetP::nbit);
+        const DomT corrected =
+            lwe[brP::domainP::n] - correction / 2 + roundoffset;
+        const uint32_t bar = 2 * N - modSwitchFromTorus<brP>(corrected);
+        for (uint32_t i = tid; i < N; i += CoopFFTThreads) {
+            StoreGlobalCoherentT(state + i, T{0});
+            const T bval = (bar == 2 * N)
+                               ? mu
+                               : (((i < (bar & (N - 1))) ^ (bar >> targetP::nbit))
+                                      ? static_cast<T>(-mu)
+                                      : mu);
+            StoreGlobalCoherentT(state + N + i, bval);
+        }
+        for (int i = tid; i < brP::domainP::n; i += CoopFFTThreads)
+            powers[i] = modSwitchFromTorus<brP>(lwe[i] + roundoffset);
+    }
+    grid.sync();
+
+    constexpr T total_offset =
+        offsetgen<targetP>() +
+        (T{1} << (std::numeric_limits<T>::digits - targetP::l * targetP::Bgbit - 1));
+    constexpr uint32_t mask = targetP::Bg - 1;
+    constexpr int32_t halfbase = targetP::Bg >> 1;
+    constexpr double denorm = 4294967296.0;
+    const double2* const xai_fft = block_xai_fft;
+
+    const double2 twist_lo = __ldg(&ntt.twist_[tid]);
+    const double2 twist_hi = __ldg(&ntt.twist_[tid + QUARTER_N]);
+    const double2 untwist_lo = __ldg(&ntt.untwist_[tid]);
+    const double2 untwist_hi = __ldg(&ntt.untwist_[tid + QUARTER_N]);
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0 = power_read[2 * block];
+        const uint32_t a1 = power_read[2 * block + 1];
+        const double2 x0_u = __ldg(&xai_fft[a0 * HALF_N + tid]);
+        const double2 x1_u = __ldg(&xai_fft[a1 * HALF_N + tid]);
+        const double2 x0_v = (a0 & 1U) ? double2{-x0_u.x - 2.0, -x0_u.y} : x0_u;
+        const double2 x1_v = (a1 & 1U) ? double2{-x1_u.x - 2.0, -x1_u.y} : x1_u;
+        const size_t block_bk_base = static_cast<size_t>(block * 2) * TRGSW_SIZE;
+
+        double2 local_u[2] = {{0.0, 0.0}, {0.0, 0.0}};
+        double2 local_v[2] = {{0.0, 0.0}, {0.0, 0.0}};
+
+        const uint32_t first_row = group * ROWS_PER_GROUP;
+        const uint32_t component = first_row / targetP::l;
+        const T c0 = LoadGlobalCoherentT(state + component * N + tid) + total_offset;
+        const T c1 = LoadGlobalCoherentT(state + component * N + tid + HALF_N) + total_offset;
+        const T c2 = LoadGlobalCoherentT(state + component * N + tid + QUARTER_N) + total_offset;
+        const T c3 = LoadGlobalCoherentT(state + component * N + tid + QUARTER_N + HALF_N) + total_offset;
+
+#pragma unroll 1
+        for (uint32_t r = 0; r < ROWS_PER_GROUP; ++r) {
+            const uint32_t row = first_row + r;
+            const uint32_t digit = row % targetP::l;
+            const uint32_t shift = 32 - (digit + 1) * targetP::Bgbit;
+            const int32_t d0 = static_cast<int32_t>((c0 >> shift) & mask) - halfbase;
+            const int32_t d1 = static_cast<int32_t>((c1 >> shift) & mask) - halfbase;
+            const int32_t d2 = static_cast<int32_t>((c2 >> shift) & mask) - halfbase;
+            const int32_t d3 = static_cast<int32_t>((c3 >> shift) & mask) - halfbase;
+
+            const double2 tw0 = double2{double(d0), double(d1)} * twist_lo;
+            const double2 tw1 = double2{double(d2), double(d3)} * twist_hi;
+            sh_fft[tid] = tw0 + tw1;
+            sh_fft[tid + QUARTER_N] = tw0 - tw1;
+            __syncthreads();
+
+            double2 reg_u, reg_v;
+            GPUFFTForward512ToRegs(sh_fft, ntt.forward_root_, tid, reg_u, reg_v);
+
+            const double2 u0 = reg_u * x0_u;
+            const double2 u1 = reg_u * x1_u;
+            const double2 v0 = reg_v * x0_v;
+            const double2 v1 = reg_v * x1_v;
+            const size_t row_base0 = block_bk_base + (row * 2) * HALF_N + tid;
+            const size_t row_base1 = row_base0 + TRGSW_SIZE;
+
+#pragma unroll
+            for (int outp = 0; outp < 2; ++outp) {
+                const double2 bk0_u = __ldg(bk + row_base0 + outp * HALF_N);
+                const double2 bk1_u = __ldg(bk + row_base1 + outp * HALF_N);
+                const double2 bk0_v = __ldg(bk + row_base0 + outp * HALF_N + QUARTER_N);
+                const double2 bk1_v = __ldg(bk + row_base1 + outp * HALF_N + QUARTER_N);
+                complex_madd(local_u[outp], u0, bk0_u);
+                complex_madd(local_u[outp], u1, bk1_u);
+                complex_madd(local_v[outp], v0, bk0_v);
+                complex_madd(local_v[outp], v1, bk1_v);
+            }
+            if constexpr (ROWS_PER_GROUP > 1) {
+                if (r + 1 < ROWS_PER_GROUP) __syncthreads();
+            }
+        }
+
+#pragma unroll
+        for (int outp = 0; outp < 2; ++outp) {
+            const size_t p_idx = (group * 2 + outp) * HALF_N + tid;
+            StoreGlobalCoherentD2(partial + p_idx, local_u[outp]);
+            StoreGlobalCoherentD2(partial + p_idx + QUARTER_N, local_v[outp]);
+        }
+        grid.sync();
+
+        if (group < 2) {
+            double2 sum_u = {0.0, 0.0};
+            double2 sum_v = {0.0, 0.0};
+#pragma unroll
+            for (int src = 0; src < Groups; ++src) {
+                const size_t p_idx = (src * 2 + group) * HALF_N + tid;
+                sum_u += LoadGlobalCoherentD2(partial + p_idx);
+                sum_v += LoadGlobalCoherentD2(partial + p_idx + QUARTER_N);
+            }
+            double2 out_lo, out_hi;
+            GPUFFTInverse512FromRegs(sh_fft, ntt.inverse_root_, tid,
+                                     sum_u, sum_v, out_lo, out_hi);
+            const double2 val_lo = out_lo * untwist_lo;
+            const double2 val_hi = out_hi * untwist_hi;
+            T s0 = LoadGlobalCoherentT(state + group * N + tid);
+            T s1 = LoadGlobalCoherentT(state + group * N + tid + HALF_N);
+            T s2 = LoadGlobalCoherentT(state + group * N + tid + QUARTER_N);
+            T s3 = LoadGlobalCoherentT(state + group * N + tid + QUARTER_N + HALF_N);
+            s0 += static_cast<T>(static_cast<int32_t>(llrint(val_lo.x * denorm)));
+            s1 += static_cast<T>(static_cast<int32_t>(llrint(val_lo.y * denorm)));
+            s2 += static_cast<T>(static_cast<int32_t>(llrint(val_hi.x * denorm)));
+            s3 += static_cast<T>(static_cast<int32_t>(llrint(val_hi.y * denorm)));
+            StoreGlobalCoherentT(state + group * N + tid, s0);
+            StoreGlobalCoherentT(state + group * N + tid + HALF_N, s1);
+            StoreGlobalCoherentT(state + group * N + tid + QUARTER_N, s2);
+            StoreGlobalCoherentT(state + group * N + tid + QUARTER_N + HALF_N, s3);
+        }
+        grid.sync();
+    }
+
+    if (group == 0) {
+        T* out = out_base + size_t(sample) * out_stride;
+        for (uint32_t i = tid; i < 2 * N; i += CoopFFTThreads)
+            out[i] = LoadGlobalCoherentT(state + i);
+    }
+}
+
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void BootstrapTLWE2TRLWEBatch1xFFTKernel(
+    TFHEpp::lvl1param::T* out_base, size_t out_stride,
+    const TFHEpp::lvl0param::T* in_base, size_t in_stride,
+    TFHEpp::lvl1param::T mu,
+    const double2* bk,
+    CuGPUFFTHandler<TFHEpp::lvl1param::n, 32> ntt)
+{
+    using brP = TFHEpp::lvl01param;
+    using targetP = TFHEpp::lvl1param;
+    using T = targetP::T;
+    using DomainT = brP::domainP::T;
+    constexpr uint32_t N = targetP::n;
+    constexpr size_t fft_bytes = (N / 2) * sizeof(double2);
+    const uint32_t tid = threadIdx.x;
+
+    extern __shared__ __align__(16) unsigned char dyn_sh[];
+    double2* const sh_fft = reinterpret_cast<double2*>(dyn_sh);
+    T* const trlwe = reinterpret_cast<T*>(dyn_sh + fft_bytes);
+    __shared__ DomainT lwe[brP::domainP::n + 1];
+
+    const DomainT* in = in_base + size_t(blockIdx.x) * in_stride;
+    for (uint32_t i = tid; i <= brP::domainP::n; i += CoopFFTThreads)
+        lwe[i] = in[i];
+    __syncthreads();
+
+    constexpr DomainT ms_roundoffset = DomainT{1} <<
+        (std::numeric_limits<DomainT>::digits - 2 - targetP::nbit);
+    const auto corr = BlockBinaryModSwitchCorrection<brP>(lwe);
+    const uint32_t bar = 2 * N - modSwitchFromTorus<brP>(
+        lwe[brP::domainP::n] - corr / 2 + ms_roundoffset);
+    RotatedTestVector<targetP>(trlwe, bar, mu);
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0 = modSwitchFromTorus<brP>(lwe[2 * block] + ms_roundoffset);
+        const uint32_t a1 = modSwitchFromTorus<brP>(lwe[2 * block + 1] + ms_roundoffset);
+        AccumulateBlockBinary256FFT<brP>(trlwe, sh_fft, block, a0, a1, bk, ntt);
+    }
+
+    T* out = out_base + size_t(blockIdx.x) * out_stride;
+    for (uint32_t i = tid; i < 2 * N; i += CoopFFTThreads)
+        out[i] = trlwe[i];
+}
+
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void BootstrapTLWE2TRLWEBatch2xFFTKernel(
+    TFHEpp::lvl1param::T* out_base, size_t out_stride,
+    const TFHEpp::lvl0param::T* in_base, size_t in_stride,
+    TFHEpp::lvl1param::T mu,
+    uint32_t count,
+    const double2* bk,
+    CuGPUFFTHandler<TFHEpp::lvl1param::n, 32> ntt)
+{
+    using brP = TFHEpp::lvl01param;
+    using targetP = TFHEpp::lvl1param;
+    using T = targetP::T;
+    using DomainT = brP::domainP::T;
+    constexpr uint32_t N = targetP::n;
+    constexpr size_t fft_bytes = (N / 2) * sizeof(double2);
+    constexpr size_t trlwe_elems = 2 * N;
+    constexpr size_t trlwe_bytes = trlwe_elems * sizeof(T);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t idx0 = blockIdx.x * 2;
+    const uint32_t idx1 = idx0 + 1;
+    const bool has_second = idx1 < count;
+
+    extern __shared__ __align__(16) unsigned char dyn_sh[];
+    double2* const sh_fft = reinterpret_cast<double2*>(dyn_sh);
+    T* const trlwe0 = reinterpret_cast<T*>(dyn_sh + fft_bytes);
+    T* const trlwe1 = reinterpret_cast<T*>(dyn_sh + fft_bytes + trlwe_bytes);
+    __shared__ DomainT lwe0[brP::domainP::n + 1];
+    __shared__ DomainT lwe1[brP::domainP::n + 1];
+
+    const DomainT* in0 = in_base + size_t(idx0) * in_stride;
+    for (uint32_t i = tid; i <= brP::domainP::n; i += CoopFFTThreads)
+        lwe0[i] = in0[i];
+    if (has_second) {
+        const DomainT* in1 = in_base + size_t(idx1) * in_stride;
+        for (uint32_t i = tid; i <= brP::domainP::n; i += CoopFFTThreads)
+            lwe1[i] = in1[i];
+    }
+    __syncthreads();
+
+    constexpr DomainT ms_roundoffset = DomainT{1} <<
+        (std::numeric_limits<DomainT>::digits - 2 - targetP::nbit);
+    const auto corr0 = BlockBinaryModSwitchCorrection<brP>(lwe0);
+    const uint32_t bar0 = 2 * N - modSwitchFromTorus<brP>(
+        lwe0[brP::domainP::n] - corr0 / 2 + ms_roundoffset);
+    RotatedTestVector<targetP>(trlwe0, bar0, mu);
+    if (has_second) {
+        const auto corr1 = BlockBinaryModSwitchCorrection<brP>(lwe1);
+        const uint32_t bar1 = 2 * N - modSwitchFromTorus<brP>(
+            lwe1[brP::domainP::n] - corr1 / 2 + ms_roundoffset);
+        RotatedTestVector<targetP>(trlwe1, bar1, mu);
+    }
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    if (has_second) {
+        for (uint32_t block = 0; block < blocks; ++block) {
+            const uint32_t a0_g0 = modSwitchFromTorus<brP>(lwe0[2 * block] + ms_roundoffset);
+            const uint32_t a1_g0 = modSwitchFromTorus<brP>(lwe0[2 * block + 1] + ms_roundoffset);
+            const uint32_t a0_g1 = modSwitchFromTorus<brP>(lwe1[2 * block] + ms_roundoffset);
+            const uint32_t a1_g1 = modSwitchFromTorus<brP>(lwe1[2 * block + 1] + ms_roundoffset);
+            AccumulateBlockBinary256FFT2x<brP>(
+                trlwe0, trlwe1, sh_fft, block,
+                a0_g0, a1_g0, a0_g1, a1_g1, bk, ntt);
+        }
+    } else {
+        for (uint32_t block = 0; block < blocks; ++block) {
+            const uint32_t a0_g0 = modSwitchFromTorus<brP>(lwe0[2 * block] + ms_roundoffset);
+            const uint32_t a1_g0 = modSwitchFromTorus<brP>(lwe0[2 * block + 1] + ms_roundoffset);
+            AccumulateBlockBinary256FFT<brP>(
+                trlwe0, sh_fft, block, a0_g0, a1_g0, bk, ntt);
+        }
+    }
+
+    T* out0 = out_base + size_t(idx0) * out_stride;
+    for (uint32_t i = tid; i < trlwe_elems; i += CoopFFTThreads)
+        out0[i] = trlwe0[i];
+    if (has_second) {
+        T* out1 = out_base + size_t(idx1) * out_stride;
+        for (uint32_t i = tid; i < trlwe_elems; i += CoopFFTThreads)
+            out1[i] = trlwe1[i];
+    }
+}
+
+// Batched HomMUXwoSE (lvl0 -> lvl1 TRLWE without sample extract).
+template <int Groups>
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void CooperativeFFTMuxWoSEBatchKernel(
+    TFHEpp::lvl1param::T* out_base, size_t out_stride,
+    const TFHEpp::lvl0param::T* inc_base, size_t inc_stride,
+    const TFHEpp::lvl0param::T* in1_base, size_t in1_stride,
+    const TFHEpp::lvl0param::T* in0_base, size_t in0_stride,
+    const double2* bk,
+    CuGPUFFTHandler<TFHEpp::lvl1param::n, 32> ntt,
+    unsigned char* scratch_base)
+{
+    using brP = TFHEpp::lvl01param;
+    using targetP = TFHEpp::lvl1param;
+    using T = targetP::T;
+    using DomT = brP::domainP::T;
+    constexpr uint32_t N = targetP::n;
+    constexpr uint32_t HALF_N = N >> 1;
+    constexpr uint32_t QUARTER_N = N >> 2;
+    constexpr uint32_t ROWS = BootstrappingTRGSWRows<targetP>;
+    constexpr uint32_t ROWS_PER_GROUP = ROWS / Groups;
+    constexpr size_t TRGSW_SIZE = size_t(ROWS) * (targetP::k + 1) * HALF_N;
+
+    auto grid = cg::this_grid();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t group = blockIdx.x % Groups;
+    const uint32_t sample = blockIdx.x / Groups;
+    const uint32_t mux_idx = sample >> 1;
+    const uint32_t branch = sample & 1U;
+
+    const size_t sample_stride = CoopFFTScratchBytes<brP, Groups>();
+    unsigned char* sample_scratch = scratch_base + size_t(sample) * sample_stride;
+    auto* state = reinterpret_cast<T*>(sample_scratch);
+    auto* partial = reinterpret_cast<double2*>(
+        sample_scratch + 2 * N * sizeof(T));
+    auto* powers = reinterpret_cast<DomT*>(
+        reinterpret_cast<unsigned char*>(partial) +
+        size_t(Groups) * 2 * HALF_N * sizeof(double2));
+    volatile DomT* power_read = powers;
+
+    extern __shared__ __align__(16) unsigned char dynamic_shared[];
+    auto* sh_fft = reinterpret_cast<double2*>(dynamic_shared);
+    __shared__ DomT lwe[brP::domainP::n + 1];
+
+    if (group == 0) {
+        const DomT* inc = inc_base + size_t(mux_idx) * inc_stride;
+        const DomT* rhs = (branch == 0)
+            ? (in1_base + size_t(mux_idx) * in1_stride)
+            : (in0_base + size_t(mux_idx) * in0_stride);
+        const DomT ca = branch == 0 ? DomT{1} : static_cast<DomT>(-1);
+        for (uint32_t i = tid; i <= brP::domainP::n; i += CoopFFTThreads) {
+            lwe[i] = ca * inc[i] + rhs[i] -
+                     (i == brP::domainP::n ? brP::domainP::μ : DomT{0});
+        }
+        __syncthreads();
+        const auto correction = BlockBinaryModSwitchCorrection<brP>(lwe);
+        constexpr DomT roundoffset =
+            DomT{1} << (std::numeric_limits<DomT>::digits - 2 - targetP::nbit);
+        const DomT corrected =
+            lwe[brP::domainP::n] - correction / 2 + roundoffset;
+        const uint32_t bar = 2 * N - modSwitchFromTorus<brP>(corrected);
+        for (uint32_t i = tid; i < N; i += CoopFFTThreads) {
+            StoreGlobalCoherentT(state + i, T{0});
+            const T bval = (bar == 2 * N)
+                               ? targetP::μ
+                               : (((i < (bar & (N - 1))) ^ (bar >> targetP::nbit))
+                                      ? static_cast<T>(-targetP::μ)
+                                      : targetP::μ);
+            StoreGlobalCoherentT(state + N + i, bval);
+        }
+        for (int i = tid; i < brP::domainP::n; i += CoopFFTThreads)
+            powers[i] = modSwitchFromTorus<brP>(lwe[i] + roundoffset);
+    }
+    grid.sync();
+
+    constexpr T total_offset =
+        offsetgen<targetP>() +
+        (T{1} << (std::numeric_limits<T>::digits - targetP::l * targetP::Bgbit - 1));
+    constexpr uint32_t mask = targetP::Bg - 1;
+    constexpr int32_t halfbase = targetP::Bg >> 1;
+    constexpr double denorm = 4294967296.0;
+    const double2* const xai_fft = block_xai_fft;
+
+    const double2 twist_lo = __ldg(&ntt.twist_[tid]);
+    const double2 twist_hi = __ldg(&ntt.twist_[tid + QUARTER_N]);
+    const double2 untwist_lo = __ldg(&ntt.untwist_[tid]);
+    const double2 untwist_hi = __ldg(&ntt.untwist_[tid + QUARTER_N]);
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0 = power_read[2 * block];
+        const uint32_t a1 = power_read[2 * block + 1];
+        const double2 x0_u = __ldg(&xai_fft[a0 * HALF_N + tid]);
+        const double2 x1_u = __ldg(&xai_fft[a1 * HALF_N + tid]);
+        const double2 x0_v = (a0 & 1U) ? double2{-x0_u.x - 2.0, -x0_u.y} : x0_u;
+        const double2 x1_v = (a1 & 1U) ? double2{-x1_u.x - 2.0, -x1_u.y} : x1_u;
+        const size_t block_bk_base = static_cast<size_t>(block * 2) * TRGSW_SIZE;
+
+        double2 local_u[2] = {{0.0, 0.0}, {0.0, 0.0}};
+        double2 local_v[2] = {{0.0, 0.0}, {0.0, 0.0}};
+
+        const uint32_t first_row = group * ROWS_PER_GROUP;
+        const uint32_t component = first_row / targetP::l;
+        const T c0 = LoadGlobalCoherentT(state + component * N + tid) + total_offset;
+        const T c1 = LoadGlobalCoherentT(state + component * N + tid + HALF_N) + total_offset;
+        const T c2 = LoadGlobalCoherentT(state + component * N + tid + QUARTER_N) + total_offset;
+        const T c3 = LoadGlobalCoherentT(state + component * N + tid + QUARTER_N + HALF_N) + total_offset;
+
+#pragma unroll 1
+        for (uint32_t r = 0; r < ROWS_PER_GROUP; ++r) {
+            const uint32_t row = first_row + r;
+            const uint32_t digit = row % targetP::l;
+            const uint32_t shift = 32 - (digit + 1) * targetP::Bgbit;
+            const int32_t d0 = static_cast<int32_t>((c0 >> shift) & mask) - halfbase;
+            const int32_t d1 = static_cast<int32_t>((c1 >> shift) & mask) - halfbase;
+            const int32_t d2 = static_cast<int32_t>((c2 >> shift) & mask) - halfbase;
+            const int32_t d3 = static_cast<int32_t>((c3 >> shift) & mask) - halfbase;
+
+            const double2 tw0 = double2{double(d0), double(d1)} * twist_lo;
+            const double2 tw1 = double2{double(d2), double(d3)} * twist_hi;
+            sh_fft[tid] = tw0 + tw1;
+            sh_fft[tid + QUARTER_N] = tw0 - tw1;
+            __syncthreads();
+
+            double2 reg_u, reg_v;
+            GPUFFTForward512ToRegs(sh_fft, ntt.forward_root_, tid, reg_u, reg_v);
+
+            const double2 u0 = reg_u * x0_u;
+            const double2 u1 = reg_u * x1_u;
+            const double2 v0 = reg_v * x0_v;
+            const double2 v1 = reg_v * x1_v;
+            const size_t row_base0 = block_bk_base + (row * 2) * HALF_N + tid;
+            const size_t row_base1 = row_base0 + TRGSW_SIZE;
+
+#pragma unroll
+            for (int outp = 0; outp < 2; ++outp) {
+                const double2 bk0_u = __ldg(bk + row_base0 + outp * HALF_N);
+                const double2 bk1_u = __ldg(bk + row_base1 + outp * HALF_N);
+                const double2 bk0_v = __ldg(bk + row_base0 + outp * HALF_N + QUARTER_N);
+                const double2 bk1_v = __ldg(bk + row_base1 + outp * HALF_N + QUARTER_N);
+                complex_madd(local_u[outp], u0, bk0_u);
+                complex_madd(local_u[outp], u1, bk1_u);
+                complex_madd(local_v[outp], v0, bk0_v);
+                complex_madd(local_v[outp], v1, bk1_v);
+            }
+            if constexpr (ROWS_PER_GROUP > 1) {
+                if (r + 1 < ROWS_PER_GROUP) __syncthreads();
+            }
+        }
+
+#pragma unroll
+        for (int outp = 0; outp < 2; ++outp) {
+            const size_t p_idx = (group * 2 + outp) * HALF_N + tid;
+            StoreGlobalCoherentD2(partial + p_idx, local_u[outp]);
+            StoreGlobalCoherentD2(partial + p_idx + QUARTER_N, local_v[outp]);
+        }
+        grid.sync();
+
+        if (group < 2) {
+            double2 sum_u = {0.0, 0.0};
+            double2 sum_v = {0.0, 0.0};
+#pragma unroll
+            for (int src = 0; src < Groups; ++src) {
+                const size_t p_idx = (src * 2 + group) * HALF_N + tid;
+                sum_u += LoadGlobalCoherentD2(partial + p_idx);
+                sum_v += LoadGlobalCoherentD2(partial + p_idx + QUARTER_N);
+            }
+            double2 out_lo, out_hi;
+            GPUFFTInverse512FromRegs(sh_fft, ntt.inverse_root_, tid,
+                                     sum_u, sum_v, out_lo, out_hi);
+            const double2 val_lo = out_lo * untwist_lo;
+            const double2 val_hi = out_hi * untwist_hi;
+            T s0 = LoadGlobalCoherentT(state + group * N + tid);
+            T s1 = LoadGlobalCoherentT(state + group * N + tid + HALF_N);
+            T s2 = LoadGlobalCoherentT(state + group * N + tid + QUARTER_N);
+            T s3 = LoadGlobalCoherentT(state + group * N + tid + QUARTER_N + HALF_N);
+            s0 += static_cast<T>(static_cast<int32_t>(llrint(val_lo.x * denorm)));
+            s1 += static_cast<T>(static_cast<int32_t>(llrint(val_lo.y * denorm)));
+            s2 += static_cast<T>(static_cast<int32_t>(llrint(val_hi.x * denorm)));
+            s3 += static_cast<T>(static_cast<int32_t>(llrint(val_hi.y * denorm)));
+            StoreGlobalCoherentT(state + group * N + tid, s0);
+            StoreGlobalCoherentT(state + group * N + tid + HALF_N, s1);
+            StoreGlobalCoherentT(state + group * N + tid + QUARTER_N, s2);
+            StoreGlobalCoherentT(state + group * N + tid + QUARTER_N + HALF_N, s3);
+        }
+        grid.sync();
+    }
+
+    if (group == 0 && branch == 0) {
+        const auto* state1 = reinterpret_cast<const T*>(sample_scratch + sample_stride);
+        T* out = out_base + size_t(mux_idx) * out_stride;
+        for (uint32_t i = tid; i < 2 * N; i += CoopFFTThreads) {
+            T val = LoadGlobalCoherentT(state + i) + LoadGlobalCoherentT(state1 + i);
+            if (i == N) val += targetP::μ;
+            out[i] = val;
+        }
+    }
+}
+
+__global__ __launch_bounds__(CoopFFTThreads, 2)
+void MuxWoSEBatch2xFFTKernel(
+    TFHEpp::lvl1param::T* out_base, size_t out_stride,
+    const TFHEpp::lvl0param::T* inc_base, size_t inc_stride,
+    const TFHEpp::lvl0param::T* in1_base, size_t in1_stride,
+    const TFHEpp::lvl0param::T* in0_base, size_t in0_stride,
+    const double2* bk,
+    CuGPUFFTHandler<TFHEpp::lvl1param::n, 32> ntt)
+{
+    using brP = TFHEpp::lvl01param;
+    using targetP = TFHEpp::lvl1param;
+    using T = targetP::T;
+    using DomainT = brP::domainP::T;
+    constexpr uint32_t N = targetP::n;
+    constexpr size_t fft_bytes = (N / 2) * sizeof(double2);
+    constexpr size_t trlwe_elems = 2 * N;
+    constexpr size_t trlwe_bytes = trlwe_elems * sizeof(T);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t idx = blockIdx.x;
+
+    extern __shared__ __align__(16) unsigned char dyn_sh[];
+    double2* const sh_fft = reinterpret_cast<double2*>(dyn_sh);
+    T* const trlwe0 = reinterpret_cast<T*>(dyn_sh + fft_bytes);
+    T* const trlwe1 = reinterpret_cast<T*>(dyn_sh + fft_bytes + trlwe_bytes);
+    __shared__ DomainT lwe0[brP::domainP::n + 1];
+    __shared__ DomainT lwe1[brP::domainP::n + 1];
+
+    const DomainT* inc = inc_base + size_t(idx) * inc_stride;
+    const DomainT* in1 = in1_base + size_t(idx) * in1_stride;
+    const DomainT* in0 = in0_base + size_t(idx) * in0_stride;
+    for (uint32_t i = tid; i <= brP::domainP::n; i += CoopFFTThreads) {
+        const DomainT off = (i == brP::domainP::n ? brP::domainP::μ : DomainT{0});
+        lwe0[i] = inc[i] + in1[i] - off;
+        lwe1[i] = static_cast<DomainT>(-inc[i]) + in0[i] - off;
+    }
+    __syncthreads();
+
+    constexpr DomainT ms_roundoffset = DomainT{1} <<
+        (std::numeric_limits<DomainT>::digits - 2 - targetP::nbit);
+    const auto corr0 = BlockBinaryModSwitchCorrection<brP>(lwe0);
+    const uint32_t bar0 = 2 * N - modSwitchFromTorus<brP>(
+        lwe0[brP::domainP::n] - corr0 / 2 + ms_roundoffset);
+    RotatedTestVector<targetP>(trlwe0, bar0, targetP::μ);
+    const auto corr1 = BlockBinaryModSwitchCorrection<brP>(lwe1);
+    const uint32_t bar1 = 2 * N - modSwitchFromTorus<brP>(
+        lwe1[brP::domainP::n] - corr1 / 2 + ms_roundoffset);
+    RotatedTestVector<targetP>(trlwe1, bar1, targetP::μ);
+
+    constexpr uint32_t blocks = brP::domainP::n / brP::domainP::ell;
+    for (uint32_t block = 0; block < blocks; ++block) {
+        const uint32_t a0_g0 = modSwitchFromTorus<brP>(lwe0[2 * block] + ms_roundoffset);
+        const uint32_t a1_g0 = modSwitchFromTorus<brP>(lwe0[2 * block + 1] + ms_roundoffset);
+        const uint32_t a0_g1 = modSwitchFromTorus<brP>(lwe1[2 * block] + ms_roundoffset);
+        const uint32_t a1_g1 = modSwitchFromTorus<brP>(lwe1[2 * block + 1] + ms_roundoffset);
+        AccumulateBlockBinary256FFT2x<brP>(
+            trlwe0, trlwe1, sh_fft, block,
+            a0_g0, a1_g0, a0_g1, a1_g1, bk, ntt);
+    }
+
+    T* out = out_base + size_t(idx) * out_stride;
+    for (uint32_t i = tid; i < trlwe_elems; i += CoopFFTThreads) {
+        T val = trlwe0[i] + trlwe1[i];
+        if (i == N) val += targetP::μ;
+        out[i] = val;
+    }
 }
 }  // namespace
 #endif
@@ -6715,6 +8211,29 @@ void MuxBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        constexpr size_t shared_bytes =
+            (brP::targetP::n / 2) * sizeof(double2) +
+            2 * (brP::targetP::k + 1) * brP::targetP::n * sizeof(typename brP::targetP::T);
+        ConfigureGateSharedMemory(ScalarMux2xFFTKernel<brP, iksP, true, false>,
+                                  shared_bytes, gpuNum);
+        if constexpr (sizeof(typename brP::targetP::T) == 8) {
+            ScalarMux2xFFTKernel<brP, iksP, true, false>
+                <<<1, CoopFFTThreads, shared_bytes, st>>>(
+                    out, inc, in1, in0, bk_ntts_lvl02[gpuNum],
+                    ksk_devs_lvl20[gpuNum], *ntt_handlers_lvl02[gpuNum]);
+        } else {
+            ScalarMux2xFFTKernel<brP, iksP, true, false>
+                <<<1, CoopFFTThreads, shared_bytes, st>>>(
+                    out, inc, in1, in0, bk_ntts[gpuNum],
+                    ksk_devs[gpuNum], *ntt_handlers[gpuNum]);
+        }
+        CuCheckError();
+        return;
+    }
+#endif
     ConfigureGateSharedMemory(__MuxBootstrap__<brP, μ, iksP>,
                               MEM4MUXGATE_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
@@ -6796,6 +8315,29 @@ void MuxBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        constexpr size_t shared_bytes =
+            (brP::targetP::n / 2) * sizeof(double2) +
+            2 * (brP::targetP::k + 1) * brP::targetP::n * sizeof(typename brP::targetP::T);
+        ConfigureGateSharedMemory(ScalarMux2xFFTKernel<brP, iksP, false, false>,
+                                  shared_bytes, gpuNum);
+        if constexpr (sizeof(typename brP::targetP::T) == 8) {
+            ScalarMux2xFFTKernel<brP, iksP, false, false>
+                <<<1, CoopFFTThreads, shared_bytes, st>>>(
+                    out, inc, in1, in0, bk_ntts_lvl02[gpuNum],
+                    ksk_devs_lvl20[gpuNum], *ntt_handlers_lvl02[gpuNum]);
+        } else {
+            ScalarMux2xFFTKernel<brP, iksP, false, false>
+                <<<1, CoopFFTThreads, shared_bytes, st>>>(
+                    out, inc, in1, in0, bk_ntts[gpuNum],
+                    ksk_devs[gpuNum], *ntt_handlers[gpuNum]);
+        }
+        CuCheckError();
+        return;
+    }
+#endif
     ConfigureGateSharedMemory(__MuxBootstrap__<iksP, brP, μ>,
                               MEM4MUXGATE_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
@@ -6878,6 +8420,29 @@ void NMuxBootstrap(typename brP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        constexpr size_t shared_bytes =
+            (brP::targetP::n / 2) * sizeof(double2) +
+            2 * (brP::targetP::k + 1) * brP::targetP::n * sizeof(typename brP::targetP::T);
+        ConfigureGateSharedMemory(ScalarMux2xFFTKernel<brP, iksP, false, true>,
+                                  shared_bytes, gpuNum);
+        if constexpr (sizeof(typename brP::targetP::T) == 8) {
+            ScalarMux2xFFTKernel<brP, iksP, false, true>
+                <<<1, CoopFFTThreads, shared_bytes, st>>>(
+                    out, inc, in1, in0, bk_ntts_lvl02[gpuNum],
+                    ksk_devs_lvl20[gpuNum], *ntt_handlers_lvl02[gpuNum]);
+        } else {
+            ScalarMux2xFFTKernel<brP, iksP, false, true>
+                <<<1, CoopFFTThreads, shared_bytes, st>>>(
+                    out, inc, in1, in0, bk_ntts[gpuNum],
+                    ksk_devs[gpuNum], *ntt_handlers[gpuNum]);
+        }
+        CuCheckError();
+        return;
+    }
+#endif
     ConfigureGateSharedMemory(__NMuxBootstrap__<iksP, brP, μ>,
                               MEM4MUXGATE_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
@@ -6938,6 +8503,29 @@ void NMuxBootstrap(typename iksP::targetP::T* const out,
                 *ntt_handlers[gpuNum]);
     }
 #else
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        constexpr size_t shared_bytes =
+            (brP::targetP::n / 2) * sizeof(double2) +
+            2 * (brP::targetP::k + 1) * brP::targetP::n * sizeof(typename brP::targetP::T);
+        ConfigureGateSharedMemory(ScalarMux2xFFTKernel<brP, iksP, true, true>,
+                                  shared_bytes, gpuNum);
+        if constexpr (sizeof(typename brP::targetP::T) == 8) {
+            ScalarMux2xFFTKernel<brP, iksP, true, true>
+                <<<1, CoopFFTThreads, shared_bytes, st>>>(
+                    out, inc, in1, in0, bk_ntts_lvl02[gpuNum],
+                    ksk_devs_lvl20[gpuNum], *ntt_handlers_lvl02[gpuNum]);
+        } else {
+            ScalarMux2xFFTKernel<brP, iksP, true, true>
+                <<<1, CoopFFTThreads, shared_bytes, st>>>(
+                    out, inc, in1, in0, bk_ntts[gpuNum],
+                    ksk_devs[gpuNum], *ntt_handlers[gpuNum]);
+        }
+        CuCheckError();
+        return;
+    }
+#endif
     ConfigureGateSharedMemory(__NMuxBootstrap__<brP, μ, iksP>,
                               MEM4MUXGATE_DYN<typename brP::targetP>);
     if constexpr (sizeof(typename brP::targetP::T) == 8) {
@@ -6967,5 +8555,384 @@ void NMuxBootstrap(typename iksP::targetP::T* const out,
 INST(TFHEpp::lvl01param, TFHEpp::lvl1param::μ, TFHEpp::lvl10param);
 INST(TFHEpp::lvl02param, TFHEpp::lvl2param::μ, TFHEpp::lvl20param);
 #undef INST
+
+template <class P>
+__global__ void __NotBootstrapBatchKernel__(
+    typename P::T* wire_out, size_t out_stride,
+    const typename P::T* wire_in, size_t in_stride,
+    const IndexedNotOp* ops, uint32_t count)
+{
+    constexpr uint32_t elems = P::k * P::n + 1;
+    const uint32_t idx = blockIdx.x;
+    if (idx >= count) return;
+    const IndexedNotOp op = ops[idx];
+    typename P::T* out = wire_out + size_t(op.out_idx) * out_stride;
+    const typename P::T* in = wire_in + size_t(op.in_idx) * in_stride;
+    for (uint32_t i = threadIdx.x; i < elems; i += blockDim.x)
+        out[i] = -in[i];
+}
+
+template <class P>
+void NotBootstrapBatch(typename P::T* wire_out, size_t out_stride,
+                       const typename P::T* wire_in, size_t in_stride,
+                       const IndexedNotOp* d_ops, uint32_t count,
+                       cudaStream_t st, int gpuNum)
+{
+    if (count == 0) return;
+    CuSafeCall(cudaSetDevice(gpuNum));
+    __NotBootstrapBatchKernel__<P><<<count, 256, 0, st>>>(
+        wire_out, out_stride, wire_in, in_stride, d_ops, count);
+    CuCheckError();
+}
+template void NotBootstrapBatch<TFHEpp::lvl0param>(
+    TFHEpp::lvl0param::T*, size_t, const TFHEpp::lvl0param::T*, size_t,
+    const IndexedNotOp*, uint32_t, cudaStream_t, int);
+template void NotBootstrapBatch<TFHEpp::lvl1param>(
+    TFHEpp::lvl1param::T*, size_t, const TFHEpp::lvl1param::T*, size_t,
+    const IndexedNotOp*, uint32_t, cudaStream_t, int);
+
+template <class brP, typename brP::targetP::T μ, class iksP>
+void MixedGateBootstrapBatch(
+    typename iksP::targetP::T* wire_out, size_t out_stride,
+    const typename brP::domainP::T* wire_in, size_t in_stride,
+    const IndexedGateOp* d_ops, uint32_t num_binary, uint32_t num_mux,
+    cudaStream_t st, int gpuNum)
+{
+    const uint32_t total_ops = num_binary + num_mux;
+    if (total_ops == 0) return;
+    CuSafeCall(cudaSetDevice(gpuNum));
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        if (TryCooperativeFFTMixedGateBatch<brP, iksP, true>(
+                wire_out, out_stride, wire_in, in_stride, d_ops,
+                num_binary, num_mux, st, gpuNum))
+            return;
+        const auto& prop = GetCachedDeviceInfo(gpuNum).prop;
+        constexpr bool is_lvl02 = std::is_same_v<brP, TFHEpp::lvl02param>;
+        const double2* bk = is_lvl02 ? bk_ntts_lvl02[gpuNum] : bk_ntts[gpuNum];
+        const typename iksP::targetP::T* ksk =
+            is_lvl02 ? ksk_devs_lvl20[gpuNum] : ksk_devs[gpuNum];
+        auto ntt = [&]() {
+            if constexpr (is_lvl02) return *ntt_handlers_lvl02[gpuNum];
+            else return *ntt_handlers[gpuNum];
+        }();
+        if (num_mux == 0 && num_binary <= uint32_t(prop.multiProcessorCount)) {
+            constexpr size_t shared_bytes =
+                (brP::targetP::n / 2) * sizeof(double2) +
+                (brP::targetP::k + 1) * brP::targetP::n * sizeof(typename brP::targetP::T);
+            ConfigureGateSharedMemory(
+                BinaryGateBatch1xFFTKernel<brP, iksP, true>, shared_bytes, gpuNum);
+            BinaryGateBatch1xFFTKernel<brP, iksP, true>
+                <<<num_binary, CoopFFTThreads, shared_bytes, st>>>(
+                    wire_out, out_stride, wire_in, in_stride, d_ops,
+                    bk, ksk, ntt);
+            CuCheckError();
+            return;
+        }
+        constexpr size_t shared_bytes =
+            (brP::targetP::n / 2) * sizeof(double2) +
+            2 * (brP::targetP::k + 1) * brP::targetP::n * sizeof(typename brP::targetP::T);
+        if (num_mux == 0) {
+            ConfigureGateSharedMemory(
+                BinaryGateBatch2xFFTKernel<brP, iksP, true>, shared_bytes, gpuNum);
+            const uint32_t grid_ctas = (num_binary + 1) / 2;
+            BinaryGateBatch2xFFTKernel<brP, iksP, true>
+                <<<grid_ctas, CoopFFTThreads, shared_bytes, st>>>(
+                    wire_out, out_stride, wire_in, in_stride, d_ops,
+                    num_binary, bk, ksk, ntt);
+            CuCheckError();
+            return;
+        }
+        if (num_binary == 0) {
+            ConfigureGateSharedMemory(
+                MuxGateBatch2xFFTKernel<brP, iksP, true>, shared_bytes, gpuNum);
+            MuxGateBatch2xFFTKernel<brP, iksP, true>
+                <<<num_mux, CoopFFTThreads, shared_bytes, st>>>(
+                    wire_out, out_stride, wire_in, in_stride, d_ops,
+                    bk, ksk, ntt);
+            CuCheckError();
+            return;
+        }
+        ConfigureGateSharedMemory(
+            MixedGateBatch2xFFTKernel<brP, iksP, true>, shared_bytes, gpuNum);
+        const uint32_t grid_ctas = num_mux + (num_binary + 1) / 2;
+        MixedGateBatch2xFFTKernel<brP, iksP, true>
+            <<<grid_ctas, CoopFFTThreads, shared_bytes, st>>>(
+                wire_out, out_stride, wire_in, in_stride, d_ops,
+                num_binary, num_mux, bk, ksk, ntt);
+        CuCheckError();
+        return;
+    }
+#endif
+    // Fallback for non-GPU-FFT builds: copy ops to host and launch per gate.
+    std::vector<IndexedGateOp> h_ops(total_ops);
+    CuSafeCall(cudaMemcpyAsync(h_ops.data(), d_ops,
+                               total_ops * sizeof(IndexedGateOp),
+                               cudaMemcpyDeviceToHost, st));
+    CuSafeCall(cudaStreamSynchronize(st));
+    for (uint32_t i = 0; i < total_ops; ++i) {
+        const auto& op = h_ops[i];
+        auto* out = wire_out + size_t(op.out_idx) * out_stride;
+        const auto* a = wire_in + size_t(op.in0_idx) * in_stride;
+        const auto* b = wire_in + size_t(op.in1_idx) * in_stride;
+        const auto* c = wire_in + size_t(op.in2_idx) * in_stride;
+        switch (static_cast<GateOpKind>(op.kind)) {
+        case GateOpKind::AND:   AndBootstrap<brP, μ, iksP>(out, a, b, st, gpuNum); break;
+        case GateOpKind::NAND:  NandBootstrap<brP, μ, iksP>(out, a, b, st, gpuNum); break;
+        case GateOpKind::ANDYN: AndYNBootstrap<brP, μ, iksP>(out, a, b, st, gpuNum); break;
+        case GateOpKind::ANDNY: AndNYBootstrap<brP, μ, iksP>(out, a, b, st, gpuNum); break;
+        case GateOpKind::OR:    OrBootstrap<brP, μ, iksP>(out, a, b, st, gpuNum); break;
+        case GateOpKind::NOR:   NorBootstrap<brP, μ, iksP>(out, a, b, st, gpuNum); break;
+        case GateOpKind::ORYN:  OrYNBootstrap<brP, μ, iksP>(out, a, b, st, gpuNum); break;
+        case GateOpKind::ORNY:  OrNYBootstrap<brP, μ, iksP>(out, a, b, st, gpuNum); break;
+        case GateOpKind::XOR:   XorBootstrap<brP, μ, iksP>(out, a, b, st, gpuNum); break;
+        case GateOpKind::XNOR:  XnorBootstrap<brP, μ, iksP>(out, a, b, st, gpuNum); break;
+        case GateOpKind::MUX:   MuxBootstrap<brP, μ, iksP>(out, a, b, c, st, gpuNum); break;
+        case GateOpKind::NMUX:  NMuxBootstrap<brP, μ, iksP>(out, a, b, c, st, gpuNum); break;
+        }
+    }
+}
+template void MixedGateBootstrapBatch<TFHEpp::lvl01param, TFHEpp::lvl1param::μ, TFHEpp::lvl10param>(
+    TFHEpp::lvl0param::T*, size_t, const TFHEpp::lvl0param::T*, size_t,
+    const IndexedGateOp*, uint32_t, uint32_t, cudaStream_t, int);
+
+template <class iksP, class brP, typename brP::targetP::T μ>
+void MixedGateBootstrapBatch(
+    typename brP::targetP::T* wire_out, size_t out_stride,
+    const typename iksP::domainP::T* wire_in, size_t in_stride,
+    const IndexedGateOp* d_ops, uint32_t num_binary, uint32_t num_mux,
+    cudaStream_t st, int gpuNum)
+{
+    const uint32_t total_ops = num_binary + num_mux;
+    if (total_ops == 0) return;
+    CuSafeCall(cudaSetDevice(gpuNum));
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<typename brP::targetP> &&
+                  μ == brP::targetP::μ) {
+        if (TryCooperativeFFTMixedGateBatch<brP, iksP, false>(
+                wire_out, out_stride, wire_in, in_stride, d_ops,
+                num_binary, num_mux, st, gpuNum))
+            return;
+        const auto& prop = GetCachedDeviceInfo(gpuNum).prop;
+        constexpr bool is_lvl02 = std::is_same_v<brP, TFHEpp::lvl02param>;
+        const double2* bk = is_lvl02 ? bk_ntts_lvl02[gpuNum] : bk_ntts[gpuNum];
+        const typename iksP::targetP::T* ksk =
+            is_lvl02 ? ksk_devs_lvl20[gpuNum] : ksk_devs[gpuNum];
+        auto ntt = [&]() {
+            if constexpr (is_lvl02) return *ntt_handlers_lvl02[gpuNum];
+            else return *ntt_handlers[gpuNum];
+        }();
+        if (num_mux == 0 && num_binary <= uint32_t(prop.multiProcessorCount)) {
+            constexpr size_t shared_bytes =
+                (brP::targetP::n / 2) * sizeof(double2) +
+                (brP::targetP::k + 1) * brP::targetP::n * sizeof(typename brP::targetP::T);
+            ConfigureGateSharedMemory(
+                BinaryGateBatch1xFFTKernel<brP, iksP, false>, shared_bytes, gpuNum);
+            BinaryGateBatch1xFFTKernel<brP, iksP, false>
+                <<<num_binary, CoopFFTThreads, shared_bytes, st>>>(
+                    wire_out, out_stride, wire_in, in_stride, d_ops,
+                    bk, ksk, ntt);
+            CuCheckError();
+            return;
+        }
+        constexpr size_t shared_bytes =
+            (brP::targetP::n / 2) * sizeof(double2) +
+            2 * (brP::targetP::k + 1) * brP::targetP::n * sizeof(typename brP::targetP::T);
+        if (num_mux == 0) {
+            ConfigureGateSharedMemory(
+                BinaryGateBatch2xFFTKernel<brP, iksP, false>, shared_bytes, gpuNum);
+            const uint32_t grid_ctas = (num_binary + 1) / 2;
+            BinaryGateBatch2xFFTKernel<brP, iksP, false>
+                <<<grid_ctas, CoopFFTThreads, shared_bytes, st>>>(
+                    wire_out, out_stride, wire_in, in_stride, d_ops,
+                    num_binary, bk, ksk, ntt);
+            CuCheckError();
+            return;
+        }
+        if (num_binary == 0) {
+            ConfigureGateSharedMemory(
+                MuxGateBatch2xFFTKernel<brP, iksP, false>, shared_bytes, gpuNum);
+            MuxGateBatch2xFFTKernel<brP, iksP, false>
+                <<<num_mux, CoopFFTThreads, shared_bytes, st>>>(
+                    wire_out, out_stride, wire_in, in_stride, d_ops,
+                    bk, ksk, ntt);
+            CuCheckError();
+            return;
+        }
+        ConfigureGateSharedMemory(
+            MixedGateBatch2xFFTKernel<brP, iksP, false>, shared_bytes, gpuNum);
+        const uint32_t grid_ctas = num_mux + (num_binary + 1) / 2;
+        MixedGateBatch2xFFTKernel<brP, iksP, false>
+            <<<grid_ctas, CoopFFTThreads, shared_bytes, st>>>(
+                wire_out, out_stride, wire_in, in_stride, d_ops,
+                num_binary, num_mux, bk, ksk, ntt);
+        CuCheckError();
+        return;
+    }
+#endif
+    std::vector<IndexedGateOp> h_ops(total_ops);
+    CuSafeCall(cudaMemcpyAsync(h_ops.data(), d_ops,
+                               total_ops * sizeof(IndexedGateOp),
+                               cudaMemcpyDeviceToHost, st));
+    CuSafeCall(cudaStreamSynchronize(st));
+    for (uint32_t i = 0; i < total_ops; ++i) {
+        const auto& op = h_ops[i];
+        auto* out = wire_out + size_t(op.out_idx) * out_stride;
+        const auto* a = wire_in + size_t(op.in0_idx) * in_stride;
+        const auto* b = wire_in + size_t(op.in1_idx) * in_stride;
+        const auto* c = wire_in + size_t(op.in2_idx) * in_stride;
+        switch (static_cast<GateOpKind>(op.kind)) {
+        case GateOpKind::AND:   AndBootstrap<iksP, brP, μ>(out, a, b, st, gpuNum); break;
+        case GateOpKind::NAND:  NandBootstrap<iksP, brP, μ>(out, a, b, st, gpuNum); break;
+        case GateOpKind::ANDYN: AndYNBootstrap<iksP, brP, μ>(out, a, b, st, gpuNum); break;
+        case GateOpKind::ANDNY: AndNYBootstrap<iksP, brP, μ>(out, a, b, st, gpuNum); break;
+        case GateOpKind::OR:    OrBootstrap<iksP, brP, μ>(out, a, b, st, gpuNum); break;
+        case GateOpKind::NOR:   NorBootstrap<iksP, brP, μ>(out, a, b, st, gpuNum); break;
+        case GateOpKind::ORYN:  OrYNBootstrap<iksP, brP, μ>(out, a, b, st, gpuNum); break;
+        case GateOpKind::ORNY:  OrNYBootstrap<iksP, brP, μ>(out, a, b, st, gpuNum); break;
+        case GateOpKind::XOR:   XorBootstrap<iksP, brP, μ>(out, a, b, st, gpuNum); break;
+        case GateOpKind::XNOR:  XnorBootstrap<iksP, brP, μ>(out, a, b, st, gpuNum); break;
+        case GateOpKind::MUX:   MuxBootstrap<iksP, brP, μ>(out, a, b, c, st, gpuNum); break;
+        case GateOpKind::NMUX:  NMuxBootstrap<iksP, brP, μ>(out, a, b, c, st, gpuNum); break;
+        }
+    }
+}
+template void MixedGateBootstrapBatch<TFHEpp::lvl10param, TFHEpp::lvl01param, TFHEpp::lvl1param::μ>(
+    TFHEpp::lvl1param::T*, size_t, const TFHEpp::lvl1param::T*, size_t,
+    const IndexedGateOp*, uint32_t, uint32_t, cudaStream_t, int);
+
+void BootstrapTLWE2TRLWEBatch(TFHEpp::lvl1param::T* out, size_t out_stride,
+                              const TFHEpp::lvl0param::T* in, size_t in_stride,
+                              TFHEpp::lvl1param::T mu, uint32_t count,
+                              cudaStream_t st, int gpuNum)
+{
+    if (count == 0) return;
+    CuSafeCall(cudaSetDevice(gpuNum));
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<TFHEpp::lvl1param>) {
+        const auto& dev_info = GetCachedDeviceInfo(gpuNum);
+        const cudaDeviceProp& prop = dev_info.prop;
+        if (CooperativeFFTDeviceSupported(prop) &&
+            count <= uint32_t(prop.multiProcessorCount / 4) &&
+            dev_info.mem_pools_supported &&
+            gpuNum < static_cast<int>(cooperative_scratch_pools.size()) &&
+            cooperative_scratch_pools[gpuNum]) {
+            const bool use_eight = count <= uint32_t(prop.multiProcessorCount / 8);
+            const int groups = use_eight ? 8 : 4;
+            const size_t scratch_per_sample = use_eight
+                ? CoopFFTScratchBytes<TFHEpp::lvl01param, 8>()
+                : CoopFFTScratchBytes<TFHEpp::lvl01param, 4>();
+            const void* kernel = use_eight
+                ? reinterpret_cast<const void*>(&CooperativeFFTBootstrapTLWE2TRLWEBatchKernel<8>)
+                : reinterpret_cast<const void*>(&CooperativeFFTBootstrapTLWE2TRLWEBatchKernel<4>);
+            constexpr size_t shared_bytes = 16384;
+            ConfigureGateSharedMemory(kernel, shared_bytes, gpuNum);
+            const int active = GetCachedMaxActiveBlocks(kernel, CoopFFTThreads, shared_bytes, gpuNum);
+            if (active > 0 && count <= uint32_t(active * prop.multiProcessorCount / groups)) {
+                unsigned char* workspace = nullptr;
+                CuSafeCall(cudaMallocFromPoolAsync(&workspace,
+                    size_t(count) * scratch_per_sample,
+                    cooperative_scratch_pools[gpuNum], st));
+                const double2* bk = bk_ntts[gpuNum];
+                auto ntt = *ntt_handlers[gpuNum];
+                void* args[] = {&out, &out_stride, &in, &in_stride, &mu, &bk, &ntt, &workspace};
+                const auto launch = cudaLaunchCooperativeKernel(
+                    kernel, dim3(groups * count), dim3(CoopFFTThreads), args,
+                    shared_bytes, st);
+                const auto release = cudaFreeAsync(workspace, st);
+                CuSafeCall(launch);
+                CuSafeCall(release);
+                return;
+            }
+        }
+        if (count <= uint32_t(prop.multiProcessorCount)) {
+            constexpr size_t shared_bytes =
+                (TFHEpp::lvl1param::n / 2) * sizeof(double2) +
+                2 * TFHEpp::lvl1param::n * sizeof(TFHEpp::lvl1param::T);
+            ConfigureGateSharedMemory(BootstrapTLWE2TRLWEBatch1xFFTKernel, shared_bytes, gpuNum);
+            BootstrapTLWE2TRLWEBatch1xFFTKernel<<<count, CoopFFTThreads, shared_bytes, st>>>(
+                out, out_stride, in, in_stride, mu, bk_ntts[gpuNum], *ntt_handlers[gpuNum]);
+            CuCheckError();
+            return;
+        }
+        constexpr size_t shared_bytes =
+            (TFHEpp::lvl1param::n / 2) * sizeof(double2) +
+            4 * TFHEpp::lvl1param::n * sizeof(TFHEpp::lvl1param::T);
+        ConfigureGateSharedMemory(BootstrapTLWE2TRLWEBatch2xFFTKernel, shared_bytes, gpuNum);
+        const uint32_t grid_ctas = (count + 1) / 2;
+        BootstrapTLWE2TRLWEBatch2xFFTKernel<<<grid_ctas, CoopFFTThreads, shared_bytes, st>>>(
+            out, out_stride, in, in_stride, mu, count, bk_ntts[gpuNum], *ntt_handlers[gpuNum]);
+        CuCheckError();
+        return;
+    }
+#endif
+    for (uint32_t i = 0; i < count; ++i) {
+        BootstrapTLWE2TRLWE(out + size_t(i) * out_stride,
+                            in + size_t(i) * in_stride, mu, st, gpuNum);
+    }
+}
+
+void MuxWoSEBootstrapBatch(TFHEpp::lvl1param::T* out, size_t out_stride,
+                           const TFHEpp::lvl0param::T* inc, size_t inc_stride,
+                           const TFHEpp::lvl0param::T* in1, size_t in1_stride,
+                           const TFHEpp::lvl0param::T* in0, size_t in0_stride,
+                           uint32_t count, cudaStream_t st, int gpuNum)
+{
+    if (count == 0) return;
+    CuSafeCall(cudaSetDevice(gpuNum));
+#if defined(CUFHE_COOPERATIVE_FFT_NAND)
+    if constexpr (USE_GPU_FFT_256_BLOCK_BINARY<TFHEpp::lvl1param>) {
+        const uint32_t total_br = 2 * count;
+        const auto& dev_info = GetCachedDeviceInfo(gpuNum);
+        const cudaDeviceProp& prop = dev_info.prop;
+        if (CooperativeFFTDeviceSupported(prop) &&
+            total_br <= uint32_t(prop.multiProcessorCount / 4) &&
+            dev_info.mem_pools_supported &&
+            gpuNum < static_cast<int>(cooperative_scratch_pools.size()) &&
+            cooperative_scratch_pools[gpuNum]) {
+            const bool use_eight = total_br <= uint32_t(prop.multiProcessorCount / 8);
+            const int groups = use_eight ? 8 : 4;
+            const size_t scratch_per_sample = use_eight
+                ? CoopFFTScratchBytes<TFHEpp::lvl01param, 8>()
+                : CoopFFTScratchBytes<TFHEpp::lvl01param, 4>();
+            const void* kernel = use_eight
+                ? reinterpret_cast<const void*>(&CooperativeFFTMuxWoSEBatchKernel<8>)
+                : reinterpret_cast<const void*>(&CooperativeFFTMuxWoSEBatchKernel<4>);
+            constexpr size_t shared_bytes = 16384;
+            ConfigureGateSharedMemory(kernel, shared_bytes, gpuNum);
+            const int active = GetCachedMaxActiveBlocks(kernel, CoopFFTThreads, shared_bytes, gpuNum);
+            if (active > 0 && total_br <= uint32_t(active * prop.multiProcessorCount / groups)) {
+                unsigned char* workspace = nullptr;
+                CuSafeCall(cudaMallocFromPoolAsync(&workspace,
+                    size_t(total_br) * scratch_per_sample,
+                    cooperative_scratch_pools[gpuNum], st));
+                const double2* bk = bk_ntts[gpuNum];
+                auto ntt = *ntt_handlers[gpuNum];
+                void* args[] = {&out, &out_stride, &inc, &inc_stride,
+                                &in1, &in1_stride, &in0, &in0_stride,
+                                &bk, &ntt, &workspace};
+                const auto launch = cudaLaunchCooperativeKernel(
+                    kernel, dim3(groups * total_br), dim3(CoopFFTThreads), args,
+                    shared_bytes, st);
+                const auto release = cudaFreeAsync(workspace, st);
+                CuSafeCall(launch);
+                CuSafeCall(release);
+                return;
+            }
+        }
+        constexpr size_t shared_bytes =
+            (TFHEpp::lvl1param::n / 2) * sizeof(double2) +
+            4 * TFHEpp::lvl1param::n * sizeof(TFHEpp::lvl1param::T);
+        ConfigureGateSharedMemory(MuxWoSEBatch2xFFTKernel, shared_bytes, gpuNum);
+        MuxWoSEBatch2xFFTKernel<<<count, CoopFFTThreads, shared_bytes, st>>>(
+            out, out_stride, inc, inc_stride, in1, in1_stride, in0, in0_stride,
+            bk_ntts[gpuNum], *ntt_handlers[gpuNum]);
+        CuCheckError();
+        return;
+    }
+#endif
+    throw std::runtime_error("MuxWoSEBootstrapBatch requires GPU-FFT block-binary build");
+}
 
 }  // namespace cufhe
