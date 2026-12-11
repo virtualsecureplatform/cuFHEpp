@@ -15,6 +15,11 @@ if(USE_FFT AND NOT USE_CONCRETE)
         aes_gpu.cu
         ascon_gpu.cu)
 endif()
+if(CUFHE_GPU_BACKEND STREQUAL "CUDA")
+    list(APPEND CUFHE_GPU_SOURCES
+        ckks_tutti_gpu.cu
+        ram_gpu.cu)
+endif()
 if(USE_FFT AND NOT USE_GPU_FFT)
     # Twiddle data from tfhe-rs (BSD 3-Clause Clear, ZAMA)
     # Must be in same link unit for CUDA __device__ variable resolution
@@ -39,7 +44,8 @@ target_include_directories(cufhe_gpu
     ${PROJECT_SOURCE_DIR}/thirdparties/TFHEpp/include
     ${PROJECT_SOURCE_DIR}/thirdparties/TFHEpp/thirdparties/cereal/include
     ${PROJECT_SOURCE_DIR}/thirdparties/TFHEpp/thirdparties/randen
-    ${PROJECT_SOURCE_DIR}/thirdparties/TFHEpp/thirdparties/spqlios
+    $<$<BOOL:${USE_SPQLIOS_INTL}>:${PROJECT_SOURCE_DIR}/thirdparties/TFHEpp/thirdparties/spqlios-intl>
+    $<$<NOT:$<BOOL:${USE_SPQLIOS_INTL}>>:${PROJECT_SOURCE_DIR}/thirdparties/TFHEpp/thirdparties/spqlios>
     )
 if(USE_FFT AND NOT USE_GPU_FFT)
     target_include_directories(cufhe_gpu

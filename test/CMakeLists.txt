@@ -239,6 +239,18 @@ if(USE_FFT AND NOT USE_CONCRETE)
     target_link_libraries(test_ascon_xof_gpu cufhe_gpu ${CUFHE_GPU_RUNTIME_TARGET})
 endif()
 
+if(CUFHE_GPU_BACKEND STREQUAL "CUDA")
+    add_executable(test_ckks_tutti_gpu test_ckks_tutti_gpu.cc)
+    target_include_directories(test_ckks_tutti_gpu PRIVATE ${CUFHE_GPU_INCLUDE_DIRECTORIES})
+    target_link_libraries(test_ckks_tutti_gpu cufhe_gpu ${CUFHE_GPU_RUNTIME_TARGET})
+
+    if(USE_BLOCK_BINARY AND USE_GPU_FFT)
+        add_executable(test_ckks_tutti_ram_gpu test_ckks_tutti_ram_gpu.cc)
+        target_include_directories(test_ckks_tutti_ram_gpu PRIVATE ${CUFHE_GPU_INCLUDE_DIRECTORIES})
+        target_link_libraries(test_ckks_tutti_ram_gpu cufhe_gpu ${CUFHE_GPU_RUNTIME_TARGET})
+    endif()
+endif()
+
 if(CUFHE_GPU_BACKEND STREQUAL "HIP")
     get_property(CUFHE_TEST_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
     foreach(target IN LISTS CUFHE_TEST_TARGETS)
