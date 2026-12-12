@@ -226,6 +226,7 @@ int test_boolean_tlwe_refresh(std::size_t count, int gpu, int reps) {
     gpu_ctx.refresh(out, in, &st);
 
     double worst = 0.0;
+    double sum_sq = 0.0;
     int flips = 0;
     for (std::size_t i = 0; i < count; ++i) {
         if (tlweSymDecrypt<L>(out[i], secret) != bits[i]) ++flips;
@@ -233,7 +234,39 @@ int test_boolean_tlwe_refresh(std::size_t count, int gpu, int reps) {
             static_cast<double>(
                 std::bit_cast<std::int32_t>(tlweSymPhase<L>(out[i], secret))),
             -32);
-        worst = std::max(worst, std::abs(phase - (bits[i] ? 0.125 : -0.125)));
+        double err = std::abs(phase - (bits[i] ? 0.125 : -0.125));
+        worst = std::max(worst, err);
+        sum_sq += err * err;
+    }
+    double rms = std::sqrt(sum_sq / static_cast<double>(count));
+
+    // For full batch (n=16384), also run 10 independent random ciphertexts (163,840 bits)
+    // to measure empirical RMS and worst-slot tail across many independent masks/overflows!
+    double multi_worst = worst;
+    double multi_rms = rms;
+    int multi_flips = flips;
+    if (count == 16384) {
+        double m_sq = sum_sq;
+        std::size_t m_tot = count;
+        for (int tr = 1; tr < 10; ++tr) {
+            for (std::size_t i = 0; i < count; ++i) {
+                bits[i] = coin(generator) != 0;
+                tlweSymEncrypt<L>(in[i], bits[i] ? L::μ : -L::μ, secret);
+            }
+            gpu_ctx.refresh(out, in);
+            for (std::size_t i = 0; i < count; ++i) {
+                if (tlweSymDecrypt<L>(out[i], secret) != bits[i]) ++multi_flips;
+                double phase = std::ldexp(
+                    static_cast<double>(
+                        std::bit_cast<std::int32_t>(tlweSymPhase<L>(out[i], secret))),
+                    -32);
+                double err = std::abs(phase - (bits[i] ? 0.125 : -0.125));
+                multi_worst = std::max(multi_worst, err);
+                m_sq += err * err;
+            }
+            m_tot += count;
+        }
+        multi_rms = std::sqrt(m_sq / static_cast<double>(m_tot));
     }
 
     // Measure device-resident zero-copy CUDA Graph latency!
@@ -290,11 +323,16 @@ int test_boolean_tlwe_refresh(std::size_t count, int gpu, int reps) {
               << ", eval=" << st.bootstrap.eval_seconds * 1e3
               << ", stc=" << st.bootstrap.stc_seconds * 1e3
               << "], sw=" << st.switching_seconds * 1e3 << ")\n"
-              << "    max phase err=" << std::setprecision(5) << worst
-              << " (graph=" << g_worst << "), flips=" << flips << "/" << g_flips
-              << "\n";
+              << "    rms phase err=" << std::setprecision(5) << rms
+              << ", max phase err=" << worst << " (graph=" << g_worst
+              << "), flips=" << flips << "/" << g_flips;
+    if (count == 16384) {
+        std::cout << " | 10-trial (163,840 bits): rms=" << multi_rms
+                  << ", max=" << multi_worst << ", flips=" << multi_flips;
+    }
+    std::cout << "\n";
 
-    if (flips != 0 || g_flips != 0) {
+    if (flips != 0 || g_flips != 0 || multi_flips != 0) {
         std::cerr << "FAIL: TLWE Boolean refresh flipped bits!\n";
         return 1;
     }
@@ -324,7 +362,9 @@ int main(int argc, char** argv) {
 
     if (mode == "all" || mode == "2bit") {
         std::cout << "\n=== 2-Bit Arbitrary LUT Discrete-CKKS Functional Bootstrapping (N=16384) ===\n";
-        if (test_discrete_2bit_lut(64, gpu, reps) != 0) return 1;
+        for (int n : {64, 1024}) {
+            if (test_discrete_2bit_lut(n, gpu, reps) != 0) return 1;
+        }
     }
 
     if (mode == "all" || mode == "tlwe") {

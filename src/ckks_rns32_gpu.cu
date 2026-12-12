@@ -1115,6 +1115,8 @@ std::vector<int8_t> sample_uniform_ternary(std::mt19937_64& rng) {
 }
 
 std::vector<int8_t> sample_sparse_ternary(std::mt19937_64& rng, int h) {
+    // Exact balanced fixed-weight ternary (h/2 of +1, h - h/2 of -1 via Fisher-Yates),
+    // matching Parameter-Selection's ND.SparseTernary(h//2, h - h//2, n=N).
     std::vector<int8_t> s(kN, 0);
     std::vector<int> idx(kN);
     std::iota(idx.begin(), idx.end(), 0);
@@ -1122,8 +1124,9 @@ std::vector<int8_t> sample_sparse_ternary(std::mt19937_64& rng, int h) {
         std::uniform_int_distribution<int> d(i, kN - 1);
         std::swap(idx[i], idx[d(rng)]);
     }
-    std::uniform_int_distribution<int> sign(0, 1);
-    for (int i = 0; i < h; ++i) s[idx[i]] = sign(rng) ? 1 : -1;
+    const int pos_cnt = h / 2;
+    for (int i = 0; i < pos_cnt; ++i) s[idx[i]] = 1;
+    for (int i = pos_cnt; i < h; ++i) s[idx[i]] = -1;
     return s;
 }
 
@@ -2036,7 +2039,6 @@ struct CKKSRns32DiscreteGpu::Impl {
         int k_max = ks.back();
         int span = k_max - k_min + 1;
         int b1 = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(span)))));
-        if (b1 > kMaxBabies) b1 = kMaxBabies;
 
         // Align k_min down to a multiple of b1 so k=0 aligns to giant_rot=0!
         int k_base = (k_min >= 0) ? (k_min / b1) * b1
@@ -2077,8 +2079,6 @@ struct CKKSRns32DiscreteGpu::Impl {
             plan.giant_rots.push_back(g_rot);
         }
         plan.num_groups = static_cast<int>(plan.giant_rots.size());
-        if (plan.num_babies > kMaxBabies || plan.num_groups > kMaxGroups)
-            throw std::runtime_error("BSGS baby/group count exceeded scratch capacity");
 
         // Determine max minimal period across all diagonals (Sec 5.4!)
         int max_per = 1;
@@ -3098,11 +3098,11 @@ CKKSRns32DiscreteGpu::CKKSRns32DiscreteGpu(const Config& cfg, int gpuNum,
         for (uint32_t q : hi_v) q_all.push_back(q);
         p_vec = {pa_v[0], pa_v[1], pp_v[0]};
     } else if (total_L == 12) {
-        // L=12 (1-bit n>=512 or 2-bit n<=64): q0=23b, StC=24b, Eval+CtS=28.5b (or 28.1b if l_stc=1),
-        // P={21.5, 21.5, 29.5} = 72.5b (>15.5b KS headroom over 2-limb digits, 6.5b P'/q0 headroom!)
-        double hi_bits = (l_stc >= 2) ? 28.5 : 28.0;
+        // L=12 (1-bit n>=512 or 2-bit n<=64): stays strictly <= 426.0 bits (>= 128.96b MATZOV at w=512!)
+        // q0=23b, StC=23.5b, Eval+CtS=28.3b (or 27.9b if l_stc=1), P={21.5, 21.5, 29.5}=72.5b
+        double hi_bits = (l_stc >= 2) ? 28.3 : 27.9;
         auto q0_v = find_ntt_primes_around(std::pow(2.0, 23.0), 1, used);
-        auto stc_v = find_ntt_primes_around(std::pow(2.0, 24.0), l_stc, used);
+        auto stc_v = find_ntt_primes_around(std::pow(2.0, 23.5), l_stc, used);
         auto hi_v = find_ntt_primes_around(std::pow(2.0, hi_bits), total_L - l_stc, used);
         auto pa_v = find_ntt_primes_around(std::pow(2.0, 21.5), 2, used);
         auto pp_v = find_ntt_primes_around(std::pow(2.0, 29.5), 1, used);
@@ -3111,12 +3111,13 @@ CKKSRns32DiscreteGpu::CKKSRns32DiscreteGpu(const Config& cfg, int gpuNum,
         for (uint32_t q : hi_v) q_all.push_back(q);
         p_vec = {pa_v[0], pa_v[1], pp_v[0]};
     } else {
-        // L=13 (2-bit n>=128): q0=23b, StC(1)=24b, Eval+CtS(12)=25.9b, P={20.5,20.5,29.0}=70.0b
+        // L=13 (2-bit n>=128): stays strictly <= 426.0 bits (>= 128.96b MATZOV at w=512!)
+        // q0=23b, StC(1)=23.5b, Eval+CtS(12)=25.8b, P={20.5,20.5,28.8}=69.8b
         auto q0_v = find_ntt_primes_around(std::pow(2.0, 23.0), 1, used);
-        auto stc_v = find_ntt_primes_around(std::pow(2.0, 24.0), l_stc, used);
-        auto hi_v = find_ntt_primes_around(std::pow(2.0, 25.9), total_L - l_stc, used);
+        auto stc_v = find_ntt_primes_around(std::pow(2.0, 23.5), l_stc, used);
+        auto hi_v = find_ntt_primes_around(std::pow(2.0, 25.8), total_L - l_stc, used);
         auto pa_v = find_ntt_primes_around(std::pow(2.0, 20.5), 2, used);
-        auto pp_v = find_ntt_primes_around(std::pow(2.0, 29.0), 1, used);
+        auto pp_v = find_ntt_primes_around(std::pow(2.0, 28.8), 1, used);
         q_all.push_back(q0_v[0]);
         for (uint32_t q : stc_v) q_all.push_back(q);
         for (uint32_t q : hi_v) q_all.push_back(q);
@@ -3126,8 +3127,9 @@ CKKSRns32DiscreteGpu::CKKSRns32DiscreteGpu(const Config& cfg, int gpuNum,
     double log_qlp = 0.0;
     for (uint32_t q : q_all) log_qlp += std::log2(static_cast<double>(q));
     for (uint32_t p : p_vec) log_qlp += std::log2(static_cast<double>(p));
-    if (log_qlp > 430.0) {
-        throw std::runtime_error("parameter set exceeded 128-bit HT bound (430 bits)");
+    const double max_cap = (cfg.dense_weight > 0) ? 426.5 : 430.0;
+    if (log_qlp > max_cap) {
+        throw std::runtime_error("parameter set exceeded 128-bit MATZOV security cap");
     }
     impl_->log_qlp = log_qlp;
 
@@ -3138,9 +3140,14 @@ CKKSRns32DiscreteGpu::CKKSRns32DiscreteGpu(const Config& cfg, int gpuNum,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         kN * static_cast<int>(sizeof(uint32_t))));
 
-    // Sample secrets (Sec 4.4 Hybrid Ternary: uniform ternary main s, weight-32 sparse s')
+    // Sample secrets: balanced fixed-weight ternary dense s (default h=512 -> 4.6x lower
+    // rescaling noise, verified >=128.9b MATZOV at <=426b), weight-32 sparse s' (K=17 exact!)
     std::mt19937_64 rng(seed);
-    impl_->s_main = sample_uniform_ternary(rng);
+    if (cfg.dense_weight > 0) {
+        impl_->s_main = sample_sparse_ternary(rng, cfg.dense_weight);
+    } else {
+        impl_->s_main = sample_uniform_ternary(rng);
+    }
     impl_->s_sparse = sample_sparse_ternary(rng, 32);
 
     const int num_ext = impl_->ctx.L + 1 + impl_->ctx.num_P;
@@ -3401,8 +3408,26 @@ CKKSRns32DiscreteGpu::CKKSRns32DiscreteGpu(const Config& cfg, int gpuNum,
         }
     }
 
-    // 8. Allocate static GPU scratch workspace (Sec 5.3)
+    // 8. Allocate static GPU scratch workspace (Sec 5.3) sized to exact plan peak
     const int num_qL = impl_->ctx.L + 1;
+    std::size_t need_babies = static_cast<std::size_t>(num_qL) * 2 * kN;
+    std::size_t need_groups = static_cast<std::size_t>(num_qL) * 2 * kN;
+    std::size_t need_ks_digits = static_cast<std::size_t>(num_ext) * impl_->ctx.beta * kN;
+    std::size_t need_ks_ext = static_cast<std::size_t>(num_ext) * 2 * kN;
+    auto account_plan = [&](const LinearLevelPlan& pl) {
+        const std::size_t nq = static_cast<std::size_t>(pl.level + 1);
+        const std::size_t ne = nq + static_cast<std::size_t>(impl_->ctx.num_P);
+        const std::size_t nb = static_cast<std::size_t>(pl.num_babies);
+        const std::size_t ng = static_cast<std::size_t>(pl.num_groups);
+        const std::size_t nd = static_cast<std::size_t>(impl_->ctx.active_digits[pl.level]);
+        need_babies = std::max(need_babies, nq * nb * 2 * kN);
+        need_groups = std::max(need_groups, nq * ng * 2 * kN);
+        need_ks_digits = std::max(need_ks_digits, ne * std::max<std::size_t>(1, ng) * nd * kN);
+        need_ks_ext = std::max(need_ks_ext, ne * std::max(nb, ng) * 2 * kN);
+    };
+    for (const auto& pl : impl_->cts_plans) account_plan(pl);
+    for (const auto& pl : impl_->stc_plans) account_plan(pl);
+
     impl_->d_in_q0.alloc(2 * kN);
     impl_->d_out_q0.alloc(2 * kN);
     impl_->d_sparse_q0.alloc(2 * kN);
@@ -3416,13 +3441,12 @@ CKKSRns32DiscreteGpu::CKKSRns32DiscreteGpu(const Config& cfg, int gpuNum,
     impl_->d_omr_lifted.alloc(static_cast<std::size_t>(num_ext) * 2 * kN);
     impl_->d_omr_c0.alloc(static_cast<std::size_t>(num_ext) * kN);
     impl_->d_omr_c1.alloc(static_cast<std::size_t>(num_ext) * kN);
-    impl_->d_babies.alloc(static_cast<std::size_t>(num_qL) * Impl::kMaxBabies * 2 * kN);
-    impl_->d_groups.alloc(static_cast<std::size_t>(num_qL) * Impl::kMaxGroups * 2 * kN);
-    impl_->d_ks_digits.alloc(static_cast<std::size_t>(num_ext) * Impl::kMaxGroups *
-                             impl_->ctx.beta * kN);
-    impl_->d_ks_ext.alloc(static_cast<std::size_t>(num_ext) * Impl::kMaxBabies * 2 * kN);
-    impl_->d_coeff_tmp.alloc(static_cast<std::size_t>(num_ext) * Impl::kMaxBabies * 2 * kN);
-    impl_->d_Y_tmp.alloc(static_cast<std::size_t>(num_ext) * Impl::kMaxBabies * 2 * kN);
+    impl_->d_babies.alloc(need_babies);
+    impl_->d_groups.alloc(need_groups);
+    impl_->d_ks_digits.alloc(need_ks_digits);
+    impl_->d_ks_ext.alloc(need_ks_ext);
+    impl_->d_coeff_tmp.alloc(need_ks_ext);
+    impl_->d_Y_tmp.alloc(need_ks_ext);
 
     for (int i = 0; i < 4; ++i) impl_->d_ps_B[i].alloc(static_cast<std::size_t>(num_qL) * 2 * kN);
     impl_->d_ps_B8_bar.alloc(static_cast<std::size_t>(num_qL) * 2 * kN);

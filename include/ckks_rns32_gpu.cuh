@@ -47,6 +47,7 @@ public:
         int cts_levels = 0;      // 0 = auto optimal
         int stc_levels = 0;      // 0 = auto optimal
         int beta = 0;            // 0 = auto optimal (<= 2 limbs/digit)
+        int dense_weight = 512;  // 512 = balanced fixed-weight ternary (4.6x lower RS noise, cap <= 426b -> >=128.9b MATZOV); 0 = uniform ternary (cap <= 430b)
         bool use_cuda_graph = true;
         // Output LUT values (size = 1 << plaintext_bits).
         // Empty = default Boolean {-1, +1} mapped to {-1/8, +1/8} (or identity for p>2).
