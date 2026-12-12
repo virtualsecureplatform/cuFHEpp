@@ -240,6 +240,10 @@ if(USE_FFT AND NOT USE_CONCRETE)
 endif()
 
 if(CUFHE_GPU_BACKEND STREQUAL "CUDA")
+    add_executable(test_ckks_rns32_gpu test_ckks_rns32_gpu.cc)
+    target_include_directories(test_ckks_rns32_gpu PRIVATE ${CUFHE_GPU_INCLUDE_DIRECTORIES})
+    target_link_libraries(test_ckks_rns32_gpu cufhe_gpu ${CUFHE_GPU_RUNTIME_TARGET})
+
     add_executable(test_ckks_tutti_gpu test_ckks_tutti_gpu.cc)
     target_include_directories(test_ckks_tutti_gpu PRIVATE ${CUFHE_GPU_INCLUDE_DIRECTORIES})
     target_link_libraries(test_ckks_tutti_gpu cufhe_gpu ${CUFHE_GPU_RUNTIME_TARGET})

@@ -667,6 +667,7 @@ struct HomomorphicRAMGpu::Impl {
     std::size_t cells = 0;
     int gpu_num = 0;
     const CKKSTuttiBooleanGpuLL13* tutti = nullptr;
+    const CKKSRns32BooleanGpu* rns32 = nullptr;
     const RamNtt1024Tables* ntt = nullptr;
 
     uint32_t* d_memory = nullptr;        // [cells * 2048]
@@ -700,7 +701,7 @@ struct HomomorphicRAMGpu::Impl {
 
 HomomorphicRAMGpu::HomomorphicRAMGpu(
     std::size_t address_bits, const CKKSTuttiBooleanGpuLL13* tutti_refresh,
-    int gpuNum)
+    int gpuNum, const CKKSRns32BooleanGpu* rns32_refresh)
     : impl_(std::make_unique<Impl>()) {
     if (address_bits < 2 || address_bits > 16)
         throw std::invalid_argument("invalid RAM address_bits");
@@ -708,6 +709,7 @@ HomomorphicRAMGpu::HomomorphicRAMGpu(
     impl_->cells = std::size_t{1} << address_bits;
     impl_->gpu_num = gpuNum;
     impl_->tutti = tutti_refresh;
+    impl_->rns32 = rns32_refresh;
 
     CuSafeCall(cudaSetDevice(gpuNum));
     impl_->ntt = &get_ram_ntt1024(gpuNum);
@@ -764,6 +766,8 @@ TFHEpp::TLWE<HomomorphicRAMGpu::L> HomomorphicRAMGpu::access(
     using Clock = std::chrono::steady_clock;
     if (backend == RamRefreshBackend::GPU_TUTTI && !impl_->tutti)
         throw std::invalid_argument("GPU_TUTTI backend requires tutti_refresh");
+    if (backend == RamRefreshBackend::GPU_RNS32_CKKS && !impl_->rns32)
+        throw std::invalid_argument("GPU_RNS32_CKKS backend requires rns32_refresh");
     if (impl_->gpu_num >= static_cast<int>(ksk_devs.size()) ||
         !ksk_devs[impl_->gpu_num])
         throw std::runtime_error("cufhe::Initialize must be called first");
@@ -889,6 +893,15 @@ TFHEpp::TLWE<HomomorphicRAMGpu::L> HomomorphicRAMGpu::access(
                 impl_->d_memory + off * 2 * kRamN,
                 impl_->d_updated_tlwe + off * lvl1_stride, lvl1_stride, cnt,
                 timings ? &timings->tutti : nullptr, stream);
+        }
+    } else if (backend == RamRefreshBackend::GPU_RNS32_CKKS) {
+        const std::size_t kBatch = impl_->rns32->maxSlots();
+        for (std::size_t off = 0; off < impl_->cells; off += kBatch) {
+            std::size_t cnt = std::min(kBatch, impl_->cells - off);
+            impl_->rns32->refreshDeviceToTRLWE(
+                impl_->d_memory + off * 2 * kRamN,
+                impl_->d_updated_tlwe + off * lvl1_stride, lvl1_stride, cnt,
+                timings ? &timings->rns32 : nullptr, stream);
         }
     } else {
         // GPU_TFHE: batched lvl10 KeySwitch + BootstrapTLWE2TRLWEBatch

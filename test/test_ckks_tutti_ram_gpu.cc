@@ -11,6 +11,7 @@
 //                           [include_cpu: 0|1]
 //                           [gpu: 0]
 #include <include/bootstrap_gpu.cuh>
+#include <include/ckks_rns32_gpu.cuh>
 #include <include/ckks_tutti_gpu.cuh>
 #include <include/cufhe_gpu.cuh>
 #include <include/ram_gpu.cuh>
@@ -55,6 +56,7 @@ struct RamBenchContext {
     const EvalKey& ek;
     const RefreshKey& cpu_tutti_key;
     const cufhe::CKKSTuttiBooleanGpuLL13& gpu_tutti;
+    const cufhe::CKKSRns32BooleanGpu& gpu_rns32;
     int measured;
     bool include_cpu;
     int gpu;
@@ -243,17 +245,20 @@ int run_size(const RamBenchContext& ctx) {
         return true;
     };
 
-    // 1 & 2: Full GPU-resident RAM (GPU_TUTTI vs GPU_TFHE)
-    cufhe::HomomorphicRAMGpu gpu_ram(A, &ctx.gpu_tutti, ctx.gpu);
+    // 1, 2 & 3: Full GPU-resident RAM (GPU_RNS32_CKKS vs GPU_TUTTI vs GPU_TFHE)
+    cufhe::HomomorphicRAMGpu gpu_ram(A, &ctx.gpu_tutti, ctx.gpu, &ctx.gpu_rns32);
     std::vector<TRLWE<L>> check_mem(cells);
 
     for (auto backend :
-         {cufhe::RamRefreshBackend::GPU_TUTTI,
+         {cufhe::RamRefreshBackend::GPU_RNS32_CKKS,
+          cufhe::RamRefreshBackend::GPU_TUTTI,
           cufhe::RamRefreshBackend::GPU_TFHE}) {
         const std::string label =
-            (backend == cufhe::RamRefreshBackend::GPU_TUTTI)
-                ? "GPU-RAM + GPU-TUTTI"
-                : "GPU-RAM + GPU-TFHE ";
+            (backend == cufhe::RamRefreshBackend::GPU_RNS32_CKKS)
+                ? "GPU-RAM + GPU-RNS32"
+                : ((backend == cufhe::RamRefreshBackend::GPU_TUTTI)
+                       ? "GPU-RAM + GPU-TUTTI"
+                       : "GPU-RAM + GPU-TFHE ");
         gpu_ram.uploadMemory(initial_mem.data());
         std::vector<bool> expected(cells);
         for (std::size_t i = 0; i < cells; ++i) expected[i] = (i & 1) != 0;
@@ -420,7 +425,20 @@ int main(int argc, char** argv) {
                   (1024.0 * 1024.0))
               << " MiB)\n";
 
-    RamBenchContext ctx{secret, *ek, *tutti_key, gpu_tutti,
+    t0 = Clock::now();
+    const std::size_t rns32_slots =
+        (addr_bits == 0 || addr_bits >= 14)
+            ? 16384
+            : std::max<std::size_t>(1024, std::size_t{1} << addr_bits);
+    cufhe::CKKSRns32BooleanGpu gpu_rns32(secret, rns32_slots, true, gpu);
+    std::cout << "RNS32 Discrete-CKKS GPU setup (slots=" << rns32_slots
+              << ", logQLP=" << gpu_rns32.logQLP() << "b): " << since(t0)
+              << " s (VRAM "
+              << (static_cast<double>(gpu_rns32.deviceBytes()) /
+                  (1024.0 * 1024.0))
+              << " MiB)\n";
+
+    RamBenchContext ctx{secret, *ek, *tutti_key, gpu_tutti, gpu_rns32,
                         measured, include_cpu, gpu};
 
     int rc = 0;
@@ -429,6 +447,7 @@ int main(int argc, char** argv) {
         rc |= run_size<10>(ctx);
         rc |= run_size<12>(ctx);
         rc |= run_size<13>(ctx);
+        rc |= run_size<14>(ctx);
     } else if (addr_bits == 8) {
         rc = run_size<8>(ctx);
     } else if (addr_bits == 10) {
@@ -437,8 +456,10 @@ int main(int argc, char** argv) {
         rc = run_size<12>(ctx);
     } else if (addr_bits == 13) {
         rc = run_size<13>(ctx);
+    } else if (addr_bits == 14) {
+        rc = run_size<14>(ctx);
     } else {
-        std::cerr << "address_bits must be 0 (all), 8, 10, 12, or 13\n";
+        std::cerr << "address_bits must be 0 (all), 8, 10, 12, 13, or 14\n";
         rc = 2;
     }
 

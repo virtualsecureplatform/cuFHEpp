@@ -4,6 +4,7 @@
 #include <memory>
 #include <vector>
 
+#include "ckks_rns32_gpu.cuh"
 #include "ckks_tutti_gpu.cuh"
 #include "gpu_runtime.cuh"
 
@@ -18,11 +19,13 @@ struct HomomorphicRAMGpuTimings {
     double write_seconds = 0.0;
     double refresh_seconds = 0.0;
     CKKSTuttiBooleanGpuTimings tutti;
+    CKKSRns32BooleanTimings rns32;
 };
 
 enum class RamRefreshBackend {
-    GPU_TUTTI,  // CUDA CKKS TUTTI Boolean batch refresh (up to 4096 cells/batch)
-    GPU_TFHE,   // CUDA TFHE per-cell keyswitch + BootstrapTLWE2TRLWEBatch
+    GPU_TUTTI,      // CUDA CKKS TUTTI Boolean batch refresh (up to 4096 cells/batch)
+    GPU_RNS32_CKKS, // CUDA 32-bit RNS Discrete-CKKS refresh (up to 16384 cells/batch, CUDA Graph)
+    GPU_TFHE,       // CUDA TFHE per-cell keyswitch + BootstrapTLWE2TRLWEBatch
 };
 
 // Full GPU-resident read-before-write homomorphic RAM for lvl1param (1-bit
@@ -30,7 +33,8 @@ enum class RamRefreshBackend {
 //   - Address: GPU lvl10 KeySwitch + CircuitBootstrappingSubsetBatch
 //   - Read:    GPU fused 2-prime 1024-pt NTT binary CMUX tree
 //   - Write:   GPU MuxWoSEBootstrapBatch + fused 1024-pt NTT demux tree
-//   - Refresh: GPU_TUTTI (CKKSTuttiBooleanGpuLL13::refreshDeviceToTRLWE)
+//   - Refresh: GPU_TUTTI (CKKSTuttiBooleanGpuLL13::refreshDeviceToTRLWE),
+//              GPU_RNS32_CKKS (CKKSRns32BooleanGpu::refreshDeviceToTRLWE),
 //              or GPU_TFHE (lvl10 KeySwitch + BootstrapTLWE2TRLWEBatch)
 //
 // Precondition: cufhe::Initialize(ek) and
@@ -42,7 +46,8 @@ public:
 
     HomomorphicRAMGpu(std::size_t address_bits,
                       const CKKSTuttiBooleanGpuLL13* tutti_refresh,
-                      int gpuNum = 0);
+                      int gpuNum = 0,
+                      const CKKSRns32BooleanGpu* rns32_refresh = nullptr);
     ~HomomorphicRAMGpu();
 
     HomomorphicRAMGpu(const HomomorphicRAMGpu&) = delete;

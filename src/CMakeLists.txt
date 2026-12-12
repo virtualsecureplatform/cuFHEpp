@@ -17,6 +17,7 @@ if(USE_FFT AND NOT USE_CONCRETE)
 endif()
 if(CUFHE_GPU_BACKEND STREQUAL "CUDA")
     list(APPEND CUFHE_GPU_SOURCES
+        ckks_rns32_gpu.cu
         ckks_tutti_gpu.cu
         ram_gpu.cu)
 endif()
